@@ -30,9 +30,10 @@ Then call the local server::
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, closing
 from functools import wraps
 from pathlib import Path
@@ -48,6 +49,7 @@ try:
         ResponsesAgentServerHost,
         ResponsesServerOptions,
     )
+    from azure.ai.agentserver.responses._id_generator import IdGenerator
     from azure.ai.agentserver.responses.models._helpers import (
         get_conversation_id,
         to_item,
@@ -62,7 +64,13 @@ except ImportError as exc:
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.errors import GraphDrained
 
+from langchain_azure_ai._toolbox_consent import (
+    _OAUTH_DRAIN_REASON,
+    _ToolboxConsent,
+    _ToolboxDiscoveryConsent,
+)
 from langchain_azure_ai.agents.hosting import (
     HostingFeature,
     _add_process_hosting_features,
@@ -115,9 +123,14 @@ from ._storage.state_store_factory import (
 )
 
 if TYPE_CHECKING:
-    from azure.ai.agentserver.responses.models import CreateResponse
+    from azure.ai.agentserver.responses.models import (
+        CreateResponse,
+        OAuthConsentRequestOutputItem,
+    )
     from langgraph.graph.state import CompiledStateGraph
     from langgraph.types import Command, Interrupt
+
+    _GraphFactory = Callable[[], CompiledStateGraph | Awaitable[CompiledStateGraph]]
 
 
 @asynccontextmanager
@@ -134,6 +147,41 @@ async def _closing_stream(
 
 
 logger = logging.getLogger(__name__)
+
+
+async def _drain_for_toolbox_consent(
+    stream: AsyncIterator[Any], consent: _ToolboxConsent
+) -> AsyncIterator[Any]:
+    """Flush the final batch and its checkpoint before emitting consent."""
+    async with _closing_stream(stream):
+        try:
+            while True:
+                with consent.bind():
+                    chunk = await anext(stream)
+                yield chunk
+        except StopAsyncIteration:
+            return
+        except GraphDrained as exc:
+            if exc.reason != _OAUTH_DRAIN_REASON:
+                raise
+
+
+def _emit_toolbox_consent(
+    stream: ResponseEventStream, consent: _ToolboxConsent, usage: UsageAccumulator
+) -> Iterator[Any]:
+    for server_label, url in consent.requests:
+        item: OAuthConsentRequestOutputItem = {
+            "id": IdGenerator.new_id("oauth", stream.response["id"]),
+            "type": "oauth_consent_request",
+            "response_id": stream.response["id"],
+            "consent_link": url,
+            "server_label": server_label,
+        }
+        builder = stream.add_output_item(item["id"])
+        yield builder.emit_added(item)
+        yield builder.emit_done(item)
+    yield stream.emit_incomplete(usage=usage.response_usage)
+
 
 StreamMode = Literal[
     "values",
@@ -365,8 +413,11 @@ class ResponsesHostServer:
       their own ``@response_handler``.
 
     Args:
-        graph: The compiled LangGraph state graph to host. By default the
-            state schema must declare a ``messages`` field. Non-
+        graph: A compiled LangGraph graph or a no-argument sync or async factory
+            returning a graph without a checkpointer. A factory runs per request
+            so tool discovery can use the current caller and be retried after
+            consent. Pass a compiled graph for checkpoint-based hosting. By
+            default the state schema must declare a ``messages`` field. Non-
             ``MessagesState`` graphs require subclassing and overriding
             :meth:`build_input` / :meth:`handle_create` (typically by
             reusing this class as a starting point).
@@ -447,7 +498,7 @@ class ResponsesHostServer:
 
     def __init__(
         self,
-        graph: "CompiledStateGraph",
+        graph: "CompiledStateGraph | _GraphFactory",
         *,
         app: Optional[ResponsesAgentServerHost] = None,
         options: Optional[ResponsesServerOptions] = None,
@@ -458,16 +509,27 @@ class ResponsesHostServer:
         applicationinsights_connection_string: Optional[str] = None,
         graceful_shutdown_timeout: Optional[int] = None,
     ) -> None:
-        self._validate_graph_schema(graph)
-        saver = getattr(graph, "checkpointer", None)
+        self._graph_factory: _GraphFactory | None = None
+        if callable(graph) and not callable(getattr(graph, "astream", None)):
+            self._graph_factory = cast("_GraphFactory", graph)
+            self._graph: CompiledStateGraph | None = None
+        else:
+            self._graph = cast("CompiledStateGraph", graph)
+            self._validate_graph_schema(self._graph)
+        saver = getattr(self._graph, "checkpointer", None)
         if enable_response_branching:
             _validate_response_branching_checkpointer(saver)
-        if isinstance(saver, BaseCheckpointSaver) and not isinstance(
-            saver, _RequestCheckpointSaver
+        if (
+            self._graph is not None
+            and isinstance(saver, BaseCheckpointSaver)
+            and not isinstance(saver, _RequestCheckpointSaver)
         ):
-            graph = graph.copy({"checkpointer": _RequestCheckpointSaver(saver)})
-        self._graph = graph
-        self._graph_has_checkpointer = _uses_langgraph_checkpointer(graph)
+            self._graph = self._graph.copy(
+                {"checkpointer": _RequestCheckpointSaver(saver)}
+            )
+        self._graph_has_checkpointer = self._graph is not None and (
+            _uses_langgraph_checkpointer(self._graph)
+        )
         self._enable_response_branching = enable_response_branching
         if enable_response_branching and (
             not self._graph_has_checkpointer
@@ -565,7 +627,13 @@ class ResponsesHostServer:
 
     @property
     def graph(self) -> "CompiledStateGraph":
-        """The hosted graph, copied to decorate a configured checkpoint saver."""
+        """The static graph, copied to decorate a configured checkpoint saver.
+
+        Raises:
+            RuntimeError: If this host builds a graph per request.
+        """
+        if self._graph is None:
+            raise RuntimeError("This Responses host builds its graph per request.")
         return self._graph
 
     # ------------------------------------------------------------------
@@ -1087,8 +1155,9 @@ class ResponsesHostServer:
            interrupts as a pair of ``function_call`` +
            ``mcp_approval_request`` items both keyed by the LangGraph
            interrupt id, and
-          5. emits ``response.completed`` (or ``response.failed`` /
-           ``response.cancelled`` on error).
+          5. emits ``response.completed`` on success, ``response.incomplete``
+           with an ``oauth_consent_request`` when Toolbox needs consent, or a
+           terminal failure event on error.
 
         Args:
             request: The parsed create-response request.
@@ -1134,7 +1203,19 @@ class ResponsesHostServer:
             yield stream.checkpoint()
 
         usage = UsageAccumulator()
+        toolbox_consent = _ToolboxConsent()
         try:
+            if self._graph_factory is None:
+                graph = self.graph
+            else:
+                with toolbox_consent.bind():
+                    built = self._graph_factory()
+                    graph = await built if inspect.isawaitable(built) else built
+                self._validate_graph_schema(graph)
+                if _uses_langgraph_checkpointer(graph):
+                    raise ValueError(
+                        "Pass a compiled graph for checkpoint-based hosting."
+                    )
             checkpoint_ref = (
                 task_storage.recovery_checkpoint_ref if recovering else None
             )
@@ -1170,12 +1251,12 @@ class ResponsesHostServer:
                     is not ResponsesHostServer.build_runnable_config
                 ):
                     checkpoint_reads.cache = None
-                checkpoint_reads.pin(getattr(self._graph, "checkpointer", None), config)
+                checkpoint_reads.pin(getattr(graph, "checkpointer", None), config)
 
             if self._is_response_branch(request, context) and checkpoint_ref is None:
                 # shortcut: Assume no unanswered tool calls; validate parent outputs
                 # in follow-up.
-                _validate_branch_state(await self._graph.aget_state(config), config)
+                _validate_branch_state(await graph.aget_state(config), config)
 
             if checkpoint_ref is not None:
                 # Crash-recovered re-entry. The graph's own persistent
@@ -1190,7 +1271,7 @@ class ResponsesHostServer:
                 if recovering:
                     logger.debug("Recovery: replaying request input")
                 # Detect a pause from a previous turn and try to resume it.
-                pending = await detect_pending_interrupts(self._graph, config)
+                pending = await detect_pending_interrupts(graph, config)
                 if pending:
                     _add_request_hosting_features(HostingFeature.HITL)
                     # HITL:
@@ -1240,11 +1321,15 @@ class ResponsesHostServer:
 
             active_interrupts: list["Interrupt"] = []
             async with _closing_stream(
-                self._graph.astream(
-                    graph_input,
-                    config=config,
-                    stream_mode=self._stream_modes,
-                    durability=self._durability,
+                _drain_for_toolbox_consent(
+                    graph.astream(
+                        graph_input,
+                        config=config,
+                        stream_mode=self._stream_modes,
+                        durability=self._durability,
+                        control=toolbox_consent.control,
+                    ),
+                    toolbox_consent,
                 )
             ) as graph_stream:
                 graph_stream = track_pending_interrupts(graph_stream, active_interrupts)
@@ -1289,7 +1374,24 @@ class ResponsesHostServer:
                 async for event in emit_interrupts(new_pending, stream):
                     yield event
 
-            yield stream.emit_completed(usage=usage.response_usage)
+            if toolbox_consent.requests:
+                for event in _emit_toolbox_consent(stream, toolbox_consent, usage):
+                    yield event
+            else:
+                yield stream.emit_completed(usage=usage.response_usage)
+        except _ToolboxDiscoveryConsent:
+            if context.shutdown.is_set():
+                await context.exit_for_recovery()
+            if cancellation_signal.is_set():
+                if context.client_cancelled:
+                    yield stream.emit_failed(
+                        code="cancelled", message="Request was cancelled."
+                    )
+                else:
+                    yield stream.emit_completed()
+                return
+            for event in _emit_toolbox_consent(stream, toolbox_consent, usage):
+                yield event
         except Exception as exc:  # noqa: BLE001
             logger.exception("LangGraph response handler failed")
             code, message = "server_error", "An internal error occurred."

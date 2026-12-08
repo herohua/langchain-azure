@@ -53,6 +53,11 @@ def _parser() -> argparse.ArgumentParser:
             "(for example, --option resilient_background=true)"
         ),
     )
+    parser.add_argument(
+        "--request-scoped-graph",
+        action="store_true",
+        help="build the Responses graph from its factory per request",
+    )
     parser.add_argument("--host", default="0.0.0.0", help="interface to bind")
     parser.add_argument(
         "--port", type=int, help="port to bind; defaults to PORT or 8088"
@@ -135,7 +140,11 @@ async def _await_graph(value: Awaitable[Any]) -> Any:
     return await value
 
 
-def _resolve_graph(value: Any, target: str) -> Any:
+def _resolve_graph(value: Any, target: str, *, defer_factory: bool = False) -> Any:
+    if defer_factory and (
+        not callable(value) or callable(getattr(value, "astream", None))
+    ):
+        raise ValueError("--request-scoped-graph requires a graph factory.")
     if callable(getattr(value, "astream", None)):
         return value
     if callable(value):
@@ -145,13 +154,15 @@ def _resolve_graph(value: Any, target: str) -> Any:
             raise ValueError(
                 f"graph factory {target!r} must accept no arguments"
             ) from exc
+        if defer_factory:
+            return value
         value = value()
     if inspect.isawaitable(value):
         value = asyncio.run(_await_graph(value))
     return value
 
 
-def _load_graph(target: str, directory: Path) -> Any:
+def _load_graph(target: str, directory: Path, *, defer_factory: bool = False) -> Any:
     try:
         module_target, symbol_target = target.rsplit(":", 1)
     except ValueError as exc:
@@ -178,7 +189,7 @@ def _load_graph(target: str, directory: Path) -> Any:
         raise ValueError(
             f"graph target {target!r} has no symbol {symbol_target!r}"
         ) from exc
-    return _resolve_graph(value, target)
+    return _resolve_graph(value, target, defer_factory=defer_factory)
 
 
 def _parse_option(raw_option: str) -> tuple[str, Any]:
@@ -238,7 +249,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         graphs = _read_graphs(config_path)
         _, target = _select_graph(graphs, args.agent)
-        graph = _load_graph(target, config_path.parent)
+        if args.request_scoped_graph and args.protocol != "responses":
+            raise ValueError("--request-scoped-graph requires the responses protocol.")
+        graph = _load_graph(
+            target, config_path.parent, defer_factory=args.request_scoped_graph
+        )
         if args.protocol == "invocations" and args.option:
             raise ValueError("--option is only supported by the responses protocol")
         options = _server_options(args.option) if args.protocol == "responses" else None
