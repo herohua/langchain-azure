@@ -162,6 +162,23 @@ def test_load_graph_awaits_async_factory(tmp_path: Path) -> None:
     assert graph == {"kind": "graph"}
 
 
+def test_main_passes_request_scoped_graph_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "graph.py").write_text(
+        "async def make_graph():\n    raise AssertionError('must run per request')\n",
+        encoding="utf-8",
+    )
+    _write_config(tmp_path, {"agent": "./graph.py:make_graph"})
+    run_server = MagicMock()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run, "_run_server", run_server)
+
+    run.main(["--protocol", "responses", "--request-scoped-graph"])
+
+    assert run_server.call_args.args[0].__name__ == "make_graph"
+
+
 def test_load_graph_preserves_callable_graph(tmp_path: Path) -> None:
     (tmp_path / "graph.py").write_text(
         "class Graph:\n"

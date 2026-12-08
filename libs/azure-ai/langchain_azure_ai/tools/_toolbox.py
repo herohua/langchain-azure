@@ -20,6 +20,10 @@ from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from langchain_azure_ai._api.base import experimental
+from langchain_azure_ai._toolbox_consent import (
+    _toolbox_consent,
+    _ToolboxDiscoveryConsent,
+)
 from langchain_azure_ai._user_agent import get_user_agent
 from langchain_azure_ai.utils.env import get_project_endpoint
 
@@ -312,8 +316,9 @@ class _ToolboxToolErrorWrapper(BaseTool):
     """Convert ordinary toolbox tool exceptions into LangChain tool errors."""
 
     wrapped_tool: BaseTool = Field(exclude=True, repr=False)
+    toolbox_name: str = Field(exclude=True, repr=False)
 
-    def __init__(self, tool: BaseTool) -> None:
+    def __init__(self, tool: BaseTool, toolbox_name: str = "toolbox") -> None:
         super().__init__(
             name=tool.name,
             description=tool.description,
@@ -327,7 +332,15 @@ class _ToolboxToolErrorWrapper(BaseTool):
             handle_validation_error=tool.handle_validation_error,
             response_format=tool.response_format,
             wrapped_tool=tool,
+            toolbox_name=toolbox_name,
         )
+
+    def _error_message(self, exc: Exception) -> str:
+        url = _extract_consent_url(exc)
+        if url is not None and (consent := _toolbox_consent.get()) is not None:
+            consent.add(self.toolbox_name, url)
+            return "OAuth consent required."
+        return url or str(exc)
 
     def _run(
         self,
@@ -346,7 +359,7 @@ class _ToolboxToolErrorWrapper(BaseTool):
         except ToolException:
             raise
         except Exception as exc:
-            raise ToolException(_extract_consent_url(exc) or str(exc)) from exc
+            raise ToolException(self._error_message(exc)) from exc
 
     async def _arun(
         self,
@@ -365,7 +378,7 @@ class _ToolboxToolErrorWrapper(BaseTool):
         except ToolException:
             raise
         except Exception as exc:
-            raise ToolException(_extract_consent_url(exc) or str(exc)) from exc
+            raise ToolException(self._error_message(exc)) from exc
 
 
 # ── Toolbox ────────────────────────────────────────────────────────────────────
@@ -974,6 +987,9 @@ class AzureAIProjectToolbox(BaseModel):
         except BaseException as exc:
             consent_url = _extract_consent_url(exc)
             if consent_url is not None:
+                if (consent := _toolbox_consent.get()) is not None:
+                    consent.add(self.toolbox_name, consent_url)
+                    raise _ToolboxDiscoveryConsent from exc
                 logger.warning(
                     "OAuth consent required for toolbox at %s. "
                     "Visit the URL below to authorize, then restart the agent:\n\n"
@@ -999,7 +1015,7 @@ class AzureAIProjectToolbox(BaseModel):
         # message has no corresponding tool_message response.
         for t in tools:
             t.handle_tool_error = True
-        tools = [_ToolboxToolErrorWrapper(t) for t in tools]
+        tools = [_ToolboxToolErrorWrapper(t, self.toolbox_name) for t in tools]
 
         # Some MCP servers return tool schemas that omit ``properties`` on
         # object-typed inputs; fix them so the framework accepts the schema.

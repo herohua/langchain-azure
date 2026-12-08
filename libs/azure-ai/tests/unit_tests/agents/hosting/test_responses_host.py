@@ -31,8 +31,12 @@ from azure.ai.agentserver.responses.models import (
     MessageContentInputTextContent,
     ResponseObject,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command, Interrupt
 from starlette.testclient import TestClient
 from starlette.types import Message
@@ -57,6 +61,7 @@ from langchain_azure_ai.agents.hosting._responses_host import (
     _scope_thread_id,
     _thread_namespace,
 )
+from langchain_azure_ai.tools import AzureAIProjectToolbox
 
 from .conftest import (  # noqa: E402
     make_checkpointed_echo_graph,
@@ -70,6 +75,117 @@ from .conftest import (  # noqa: E402
 
 def _client(server: ResponsesHostServer) -> TestClient:
     return TestClient(server.app)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("stage", "code", "scheme"),
+    [
+        ("discovery", -32006, "https"),
+        ("execution", -32006, "https"),
+        ("checkpointed_execution", -32006, "https"),
+        ("execution", -32000, "https"),
+        ("execution", -32006, "http"),
+    ],
+)
+def test_toolbox_oauth_consent(
+    stage: str, code: int, scheme: str, stream: bool
+) -> None:
+    url = f"{scheme}://logic-region.consent.azure-apihub.net/login?data=test"
+    error = RuntimeError("Consent required")
+    error.error = SimpleNamespace(code=code, message=url)  # type: ignore[attr-defined]
+    needs_consent = code == -32006 and scheme == "https"
+    toolbox = AzureAIProjectToolbox(
+        project_endpoint="https://example.test/api/projects/demo", toolbox_name="tb"
+    )
+    sibling_calls: list[bool] = []
+    authorized = False
+
+    async def protected() -> str:
+        raise ExceptionGroup("tool invocation", [error])
+
+    async def sibling() -> str:
+        sibling_calls.append(True)
+        return "sibling completed"
+
+    def model(state: MessagesState) -> dict[str, Any]:
+        after_tools = isinstance(state["messages"][-1], ToolMessage)
+        if authorized or (not needs_consent and after_tools):
+            return {"messages": [AIMessage(content="Done")]}
+        assert not after_tools
+        return {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": name, "args": {}, "id": f"call_{name}"}
+                        for name in ("protected", "sibling")
+                    ],
+                )
+            ]
+        }
+
+    async def factory() -> Any:
+        if authorized:
+            return make_echo_graph()
+        tools = await toolbox._fetch_tools(
+            SimpleNamespace(
+                get_tools=AsyncMock(
+                    side_effect=error if stage == "discovery" else None,
+                    return_value=[
+                        StructuredTool.from_function(
+                            coroutine=fn, description=fn.__name__
+                        )
+                        for fn in (protected, sibling)
+                    ],
+                )
+            )
+        )
+        graph = StateGraph(MessagesState)
+        graph.add_node("model", model)
+        graph.add_node("tools", ToolNode(tools))
+        graph.add_edge(START, "model")
+        graph.add_conditional_edges("model", tools_condition)
+        graph.add_edge("tools", "model")
+        saver = InMemorySaver() if stage == "checkpointed_execution" else None
+        return graph.compile(checkpointer=saver)
+
+    graph_or_factory = (
+        asyncio.run(factory()) if stage == "checkpointed_execution" else factory
+    )
+    with _client(ResponsesHostServer(graph_or_factory)) as client:
+        response = client.post("/responses", json={"input": "Hello", "stream": stream})
+        assert response.status_code == 200, response.text
+        status = "incomplete" if needs_consent else "completed"
+        if stream:
+            events = _parse_sse(response.text)
+            assert events[-1][0] == f"response.{status}"
+            payload = events[-1][1]["response"]
+        else:
+            payload = response.json()
+        assert payload["status"] == status
+        items = [
+            item
+            for item in payload["output"]
+            if item["type"] == "oauth_consent_request"
+        ]
+        assert len(sibling_calls) == int(stage != "discovery")
+        if not needs_consent:
+            assert not items
+            return
+        assert [(item["server_label"], item["consent_link"]) for item in items] == [
+            ("tb", url)
+        ]
+        other_items = [item for item in payload["output"] if item not in items]
+        assert url not in str(other_items)
+
+        authorized = True
+        retry = client.post(
+            "/responses", json={"input": "Retry", "previous_response_id": payload["id"]}
+        )
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["status"] == "completed"
+        assert len(sibling_calls) == int(stage != "discovery")
 
 
 @pytest.mark.parametrize("ending", ["success", "failure", "cancel", "close"])

@@ -376,6 +376,20 @@ The graph's input state must include a `messages` field.
 It supports JSON and streaming responses, background execution, conversation
 steering, and human-in-the-loop interrupts.
 
+When a configured Foundry Toolbox tool call needs OAuth consent, the host
+returns an `oauth_consent_request` with a `consent_link` and ends the response
+as `incomplete`. The client should display the link directly, then send a new
+request with `previous_response_id` after the user authorizes. The host does not
+automatically replay tool calls that already ran.
+
+To surface consent required during tool discovery, load the Toolbox inside a
+no-argument graph factory and pass the factory to `ResponsesHostServer`. With
+`hosting.run`, use `--request-scoped-graph` with a factory target in
+`langgraph.json`. The host runs this factory per request, so the next request can
+discover tools again. Use a factory without a checkpointer; checkpointed
+hosting still takes a compiled graph. Discovery outside the host keeps the
+existing `oauth_consent_required` fallback tool.
+
 Conversation steering (`steerable_conversations=True`) and crash recovery
 (`resilient_background=True`) are experimental and emit feature-level
 `ExperimentalWarning` warnings when enabled.
