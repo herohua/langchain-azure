@@ -1979,6 +1979,9 @@ class AzureSearch(VectorStore):
 
                     Can include things like:
 
+                    - k: Number of documents to return. A per-call `k` takes
+                        precedence over this value, which overrides the
+                        retriever's `k` field (default: `4`).
                     - score_threshold: Minimum relevance threshold
                         for `similarity_score_threshold`
                     - fetch_k: Amount of documents to pass to MMR algorithm
@@ -2010,9 +2013,10 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
     "semantic_hybrid", "similarity_score_threshold", "hybrid_score_threshold",
     or "semantic_hybrid_score_threshold"."""
     k: int = 4
-    """Number of documents to return."""
+    """Number of documents to return unless overridden by search arguments."""
     search_kwargs: dict = {}
     """Search params.
+        k: Number of documents to return, overridden by a per-call `k`.
         score_threshold: Minimum relevance threshold
             for similarity_score_threshold
         fetch_k: Amount of documents to pass to MMR algorithm (Default: 20)
@@ -2049,7 +2053,7 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
         return values
 
     def _get_search_params(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        params = {**self.search_kwargs, **kwargs}
+        params = {"k": self.k, **self.search_kwargs, **kwargs}
         filter_expression = params.pop("filter", None)
         if filter_expression is not None:
             if params.get("filters") is not None:
@@ -2066,30 +2070,30 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
         params = self._get_search_params(kwargs)
 
         if self.search_type == "similarity":
-            docs = self.vectorstore.vector_search(query, k=self.k, **params)
+            docs = self.vectorstore.vector_search(query, **params)
         elif self.search_type == "similarity_score_threshold":
             docs = [
                 doc
                 for doc, _ in self.vectorstore.similarity_search_with_relevance_scores(
-                    query, k=self.k, **params
+                    query, **params
                 )
             ]
         elif self.search_type == "hybrid":
-            docs = self.vectorstore.hybrid_search(query, k=self.k, **params)
+            docs = self.vectorstore.hybrid_search(query, **params)
         elif self.search_type == "hybrid_score_threshold":
             docs = [
                 doc
                 for doc, _ in self.vectorstore.hybrid_search_with_relevance_scores(
-                    query, k=self.k, **params
+                    query, **params
                 )
             ]
         elif self.search_type == "semantic_hybrid":
-            docs = self.vectorstore.semantic_hybrid_search(query, k=self.k, **params)
+            docs = self.vectorstore.semantic_hybrid_search(query, **params)
         elif self.search_type == "semantic_hybrid_score_threshold":
             docs = [
                 doc
                 for doc, _ in self.vectorstore.semantic_hybrid_search_with_score(
-                    query, k=self.k, **params
+                    query, **params
                 )
             ]
         else:
@@ -2106,32 +2110,30 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
         params = self._get_search_params(kwargs)
 
         if self.search_type == "similarity":
-            docs = await self.vectorstore.avector_search(query, k=self.k, **params)
+            docs = await self.vectorstore.avector_search(query, **params)
         elif self.search_type == "similarity_score_threshold":
             docs_and_scores = (
                 await self.vectorstore.asimilarity_search_with_relevance_scores(
-                    query, k=self.k, **params
+                    query, **params
                 )
             )
             docs = [doc for doc, _ in docs_and_scores]
         elif self.search_type == "hybrid":
-            docs = await self.vectorstore.ahybrid_search(query, k=self.k, **params)
+            docs = await self.vectorstore.ahybrid_search(query, **params)
         elif self.search_type == "hybrid_score_threshold":
             docs_and_scores = (
                 await self.vectorstore.ahybrid_search_with_relevance_scores(
-                    query, k=self.k, **params
+                    query, **params
                 )
             )
             docs = [doc for doc, _ in docs_and_scores]
         elif self.search_type == "semantic_hybrid":
-            docs = await self.vectorstore.asemantic_hybrid_search(
-                query, k=self.k, **params
-            )
+            docs = await self.vectorstore.asemantic_hybrid_search(query, **params)
         elif self.search_type == "semantic_hybrid_score_threshold":
             docs = [
                 doc
                 for doc, _ in await self.vectorstore.asemantic_hybrid_search_with_score(
-                    query, k=self.k, **params
+                    query, **params
                 )
             ]
         else:
