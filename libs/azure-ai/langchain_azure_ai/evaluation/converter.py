@@ -45,7 +45,7 @@ def messages_to_foundry_format(
         ``role`` and ``content``, or ``""`` when that side is empty.
     """
     if not messages:
-        return {"query": "", "response": "", "tool_definitions": None}
+        return {"query": "", "response": "", "tool_definitions": tool_definitions}
 
     # Find the split point: last user message
     split_idx = 0

@@ -203,6 +203,7 @@ class FoundryEvaluator:
                     "data_mapping": {
                         "query": "{{item.query}}",
                         "response": "{{item.response}}",
+                        "tool_definitions": "{{item.tool_definitions}}",
                     },
                 }
             ]
@@ -233,7 +234,8 @@ class FoundryEvaluator:
         Args:
             query: The query in Foundry format (string or message array).
             response: The response in Foundry format.
-            tool_definitions: Optional tool schemas.
+            tool_definitions: Optional tool schemas. When omitted, an empty
+                list is sent to the evaluator.
             tracer: Optional ``AzureAIOpenTelemetryTracer`` to emit
                 evaluation events.
             run_id: Optional run ID for the tracer event.
@@ -281,7 +283,11 @@ class FoundryEvaluator:
                             item={
                                 "query": query,
                                 "response": response,
-                                "tool_definitions": tool_definitions,
+                                "tool_definitions": (
+                                    tool_definitions
+                                    if tool_definitions is not None
+                                    else []
+                                ),
                             }
                         ),
                     ],
