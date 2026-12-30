@@ -2,10 +2,12 @@
 
 import json
 from collections.abc import Iterator
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from aiohttp import ClientResponse
 
 from langchain_azure_ai.retrievers.azure_ai_search import AzureAISearchRetriever
 
@@ -233,6 +235,37 @@ async def test_ainvoke_follows_continuation_until_limit(
         assert request.kwargs["headers"] == retriever._headers
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("top_k", [None, 4])
+@pytest.mark.parametrize("repeated_page", [0, 1], ids=["cycle", "self-loop"])
+async def test_invoke_rejects_repeated_continuation(
+    asynchronous: bool,
+    top_k: int | None,
+    repeated_page: int,
+    sync_request: MagicMock,
+) -> None:
+    first, second, last = search_pages()
+    pages = [first, second, deepcopy((first, second)[repeated_page]), last]
+    retriever = make_retriever()
+    retriever.top_k = top_k
+    with pytest.raises(ValueError, match="Search continuation repeats"):
+        if asynchronous:
+            session_cm, session = make_async_session(200, first)
+            session.get.side_effect = [
+                make_async_session(200, page)[1].get.return_value for page in pages
+            ]
+            with patch("aiohttp.ClientSession", return_value=session_cm):
+                await retriever.ainvoke("cats")
+        else:
+            sync_request.side_effect = [
+                MagicMock(status_code=200, text=json.dumps(page)) for page in pages
+            ]
+            retriever.invoke("cats")
+
+    requests = session.get if asynchronous else sync_request
+    assert requests.call_count == 3
+
+
 def test_invoke_raises_on_continuation_error(sync_request: MagicMock) -> None:
     sync_request.side_effect = [
         MagicMock(status_code=200, text=json.dumps(search_pages()[0])),
@@ -262,6 +295,29 @@ async def test_ainvoke_raises_on_continuation_error(reuse_session: bool) -> None
     with patch("aiohttp.ClientSession", return_value=session_cm):
         with pytest.raises(Exception, match="Error in search request"):
             await retriever.ainvoke("cats")
+
+
+@pytest.mark.parametrize("status", [302, 403])
+async def test_ainvoke_continuation_error_reports_status_without_response_details(
+    status: int,
+) -> None:
+    session_cm, session = make_async_session(200, search_pages()[0])
+    error_cm = make_async_session(status, {})[1].get.return_value
+    response = error_cm.__aenter__.return_value
+    response.url = NEXT_PAGE_URL
+    response.reason = "Gateway response"
+    response.headers = {
+        "Location": "https://redirect.example/docs",
+        "X-Gateway-Context": "synthetic-response-detail",
+    }
+    response.__str__.side_effect = lambda: ClientResponse.__repr__(response)
+    session.get.side_effect = [session.get.return_value, error_cm]
+
+    with patch("aiohttp.ClientSession", return_value=session_cm):
+        with pytest.raises(Exception, match="Error in search request:") as error:
+            await make_retriever().ainvoke("cats")
+
+    assert str(error.value) == f"Error in search request: {status}"
 
 
 UNSAFE_NEXT_PAGE_URLS = [

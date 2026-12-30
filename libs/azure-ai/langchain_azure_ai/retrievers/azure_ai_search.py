@@ -125,9 +125,11 @@ class AzureAISearchRetriever(BaseRetriever):
     top_k: Optional[int] = None
     """Number of results to retrieve across pages. Set to None to retrieve all
     results, following continuations until exhausted. A positive limit stops
-    paging as soon as that many results have been retrieved. Continuations must
-    use absolute URLs on the configured HTTPS origin; invalid destinations raise
-    ValueError. HTTP redirects are not followed and raise a search-request error."""
+    paging as soon as that many results have been retrieved. A continuation
+    that repeats a previously requested URL raises ValueError before its page
+    is counted. Continuations must use absolute URLs on the configured HTTPS
+    origin; invalid destinations raise ValueError. HTTP redirects are not
+    followed and raise a search-request error."""
     filter: Optional[str] = None
     """OData $filter expression to apply to the search query."""
 
@@ -221,19 +223,30 @@ class AzureAISearchRetriever(BaseRetriever):
         ):
             raise ValueError(error)
 
+    @staticmethod
+    def _reject_repeated_continuation(
+        next_url: object, requested_urls: set[str]
+    ) -> None:
+        if isinstance(next_url, str) and next_url in requested_urls:
+            raise ValueError("Search continuation repeats a previously requested URL.")
+
     def _search(self, query: str) -> List[dict]:
         initial_url = self._build_search_url(query)
         search_url = initial_url
         results: List[dict] = []
+        requested_urls: set[str] = set()
         with requests.Session() as session:
             while search_url:
                 self._validate_search_url(search_url, initial_url)
+                requested_urls.add(search_url)
                 response = session.get(
                     search_url, headers=self._headers, allow_redirects=False
                 )
                 if response.status_code != 200:
                     raise Exception(f"Error in search request: {response}")
                 response_json = json.loads(response.text)
+                search_url = response_json.get("@odata.nextLink")
+                self._reject_repeated_continuation(search_url, requested_urls)
                 results.extend(response_json["value"])
                 if (
                     self.top_k is not None
@@ -241,7 +254,6 @@ class AzureAISearchRetriever(BaseRetriever):
                     and len(results) >= self.top_k
                 ):
                     return results[: self.top_k]
-                search_url = response_json.get("@odata.nextLink")
 
         return results
 
@@ -257,18 +269,21 @@ class AzureAISearchRetriever(BaseRetriever):
         initial_url = self._build_search_url(query)
         search_url = initial_url
         results: List[dict] = []
+        requested_urls: set[str] = set()
         while search_url:
             self._validate_search_url(search_url, initial_url)
+            requested_urls.add(search_url)
             async with session.get(
                 search_url, headers=self._headers, allow_redirects=False
             ) as response:
                 if response.status != 200:
-                    raise Exception(f"Error in search request: {response}")
+                    raise Exception(f"Error in search request: {response.status}")
                 response_json = await response.json()
+            search_url = response_json.get("@odata.nextLink")
+            self._reject_repeated_continuation(search_url, requested_urls)
             results.extend(response_json["value"])
             if self.top_k is not None and self.top_k > 0 and len(results) >= self.top_k:
                 return results[: self.top_k]
-            search_url = response_json.get("@odata.nextLink")
 
         return results
 
