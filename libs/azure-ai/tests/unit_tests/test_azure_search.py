@@ -914,6 +914,85 @@ _RETRIEVER_SEARCH_TYPES = [
 
 
 @pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("search_type", "method_name", "returns_scores"),
+    [
+        ("similarity", "vector_search", False),
+        (
+            "similarity_score_threshold",
+            "similarity_search_with_relevance_scores",
+            True,
+        ),
+        ("hybrid", "hybrid_search", False),
+        ("hybrid_score_threshold", "hybrid_search_with_relevance_scores", True),
+        ("semantic_hybrid", "semantic_hybrid_search", False),
+        (
+            "semantic_hybrid_score_threshold",
+            "semantic_hybrid_search_with_score",
+            True,
+        ),
+    ],
+)
+async def test_retriever_dispatch_preserves_documents(
+    search_type: str, method_name: str, returns_scores: bool, use_async: bool
+) -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+    from langchain_core.documents import Document
+
+    documents = [Document(page_content="first"), Document(page_content="second")]
+    results = list(zip(documents, [0.4, 0.9])) if returns_scores else documents
+    if use_async:
+        method_name = "a" + method_name
+
+    with (
+        patch.object(SearchIndexClient, "get_index", mock_default_index),
+        patch.object(
+            AzureSearch, method_name, autospec=True, return_value=results
+        ) as search,
+    ):
+        store = create_vector_store()
+        retriever = store.as_retriever(
+            search_type=search_type,
+            k=2,
+            search_kwargs={"filter": "tenant eq 'a'", "score_threshold": 0.1},
+        )
+        if use_async:
+            actual = await retriever.ainvoke("query", score_threshold=0.3)
+            search.assert_awaited_once_with(
+                store, "query", k=2, filters="tenant eq 'a'", score_threshold=0.3
+            )
+        else:
+            actual = retriever.invoke("query", score_threshold=0.3)
+            search.assert_called_once_with(
+                store, "query", k=2, filters="tenant eq 'a'", score_threshold=0.3
+            )
+
+    assert actual == documents
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_retriever_rejects_invalid_search_type(use_async: bool) -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with patch.object(SearchIndexClient, "get_index", mock_default_index):
+        store = create_vector_store()
+        with pytest.raises(ValueError, match="search_type of invalid not allowed"):
+            store.as_retriever(search_type="invalid")
+
+        retriever = store.as_retriever()
+        assert retriever.search_type == "hybrid"
+        assert retriever.k == 4
+        retriever.search_type = "invalid"
+        with pytest.raises(ValueError, match="search_type of invalid not allowed"):
+            if use_async:
+                await retriever.ainvoke("query")
+            else:
+                retriever.invoke("query")
+
+
+@pytest.mark.requires("azure.search.documents")
 @pytest.mark.parametrize("search_type", _RETRIEVER_SEARCH_TYPES)
 @pytest.mark.parametrize("filter_param", ["filter", "filters"])
 def test_retriever_applies_filter(search_type: str, filter_param: str) -> None:
