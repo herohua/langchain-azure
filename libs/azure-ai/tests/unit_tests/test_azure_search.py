@@ -3,7 +3,7 @@ import base64
 import json
 import uuid
 import warnings
-from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Literal, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -522,6 +522,58 @@ async def test_async_ids_used_correctly() -> None:
     assert sync_ids == async_ids == ids_provided
     assert [doc["id"] for doc in uploaded["sync"][0]] == ids_provided
     assert [doc["id"] for doc in uploaded["async"][0]] == ids_provided
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("key_field", ["id", "chunk_id"])
+@pytest.mark.parametrize("key_encoding", ["preserve", "base64"])
+async def test_metadata_does_not_override_uploaded_key(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    key_field: str,
+    key_encoding: Literal["preserve", "base64"],
+) -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+    from azure.search.documents.indexes.models import SimpleField
+
+    monkeypatch.setenv("AZURESEARCH_FIELDS_ID", key_field)
+    with patch.object(SearchIndexClient, "get_index", mock_default_index):
+        vector_store = create_vector_store()
+    vector_store.fields.append(SimpleField(name="category", type="Edm.String"))
+    upload = (
+        AsyncMock(return_value=[Mock(succeeded=True)])
+        if is_async
+        else Mock(return_value=[Mock(succeeded=True)])
+    )
+    client = vector_store.async_client if is_async else vector_store.client
+    metadata = {key_field: "source-1", "category": "reports"}
+    with patch.object(client, "upload_documents", upload):
+        if is_async:
+            ids = await vector_store.aadd_texts(
+                ["text"],
+                metadatas=[metadata],
+                keys=["doc-1"],
+                key_encoding=key_encoding,
+            )
+        else:
+            ids = vector_store.add_texts(
+                ["text"],
+                metadatas=[metadata],
+                keys=["doc-1"],
+                key_encoding=key_encoding,
+            )
+
+    expected_id = (
+        "doc-1"
+        if key_encoding == "preserve"
+        else base64.urlsafe_b64encode(b"doc-1").decode("ascii")
+    )
+    assert ids == [expected_id]
+    doc = upload.call_args.kwargs["documents"][0]
+    assert doc[key_field] == ids[0]
+    assert json.loads(doc["metadata"]) == metadata
+    assert doc["category"] == "reports"
 
 
 @pytest.mark.requires("azure.search.documents")
