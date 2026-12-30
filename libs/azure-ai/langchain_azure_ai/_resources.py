@@ -221,9 +221,18 @@ def _apply_client_options(
         if isinstance(values.get(key), Mapping):
             options[key] = values[key]
 
-    if not options:
-        return sync_openai, async_openai
-    return sync_openai.with_options(**options), async_openai.with_options(**options)
+    sync_options = options.copy()
+    async_options = options.copy()
+    if values.get("http_client") is not None:
+        sync_options["http_client"] = values["http_client"]
+    if values.get("http_async_client") is not None:
+        async_options["http_client"] = values["http_async_client"]
+
+    if sync_options:
+        sync_openai = sync_openai.with_options(**sync_options)
+    if async_options:
+        async_openai = async_openai.with_options(**async_options)
+    return sync_openai, async_openai
 
 
 def _configure_openai_credential_values(

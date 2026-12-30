@@ -71,6 +71,11 @@ For more details and tutorials, see the [Microsoft Foundry development guide](ht
 Prefer Microsoft Entra ID authentication with `DefaultAzureCredential`.
 For local development, sign in with `az login`.
 
+The OpenAI-compatible chat and embedding models accept an `httpx.Client` as
+`http_client` and an `httpx.AsyncClient` as `http_async_client` to customize
+their synchronous and asynchronous HTTP transports independently. If either
+option is omitted, that side uses its default HTTP client.
+
 #### Responses API
 
 Call a Microsoft Foundry model using the Responses API:

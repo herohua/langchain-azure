@@ -4,6 +4,7 @@ import importlib
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import openai
 import pytest
 from azure.core.credentials import AccessToken, TokenCredential
@@ -303,6 +304,17 @@ class TestPrebuiltClientOptions:
                 **_client_kwargs("endpoint_key_api_version"),
             )
 
+    @pytest.mark.parametrize(
+        "bad_option", [{"http_client": "bad"}, {"http_async_client": "bad"}]
+    )
+    def test_invalid_http_client_types_raise_error(self, bad_option: dict) -> None:
+        with pytest.raises(TypeError, match="http_client"):
+            AzureAIOpenAIApiChatModel(
+                model="gpt-4o",
+                **bad_option,
+                **_client_kwargs("endpoint_key_api_version"),
+            )
+
     def test_explicit_none_timeout_wins_over_request_timeout(self) -> None:
         m = AzureAIOpenAIApiChatModel(  # type: ignore[call-arg]
             model="gpt-4o",
@@ -324,3 +336,110 @@ class TestPrebuiltClientOptions:
         for client in (m.root_client, m.root_async_client):
             assert client._custom_query["api-version"] == "2025-01-01"
             assert client._custom_query["foo"] == "bar"
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "endpoint_key_api_version",
+            "endpoint_token_credential",
+            "project_endpoint_token_credential",
+        ],
+    )
+    @pytest.mark.parametrize("supplied", ["sync", "async", "both", "neither"])
+    @pytest.mark.parametrize("use_responses_api", [False, True])
+    async def test_http_clients_are_used_for_requests(
+        self, case: str, supplied: str, use_responses_api: bool
+    ) -> None:
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if use_responses_api:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "response-test",
+                        "object": "response",
+                        "created_at": 0,
+                        "model": "gpt-4o",
+                        "status": "completed",
+                        "output": [
+                            {
+                                "id": "message-test",
+                                "type": "message",
+                                "role": "assistant",
+                                "status": "completed",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": "hello",
+                                        "annotations": [],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chat-test",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "hello"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as sync_http:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(respond)
+            ) as async_http:
+                options: dict[str, Any] = {}
+                if supplied in ("sync", "both"):
+                    options["http_client"] = sync_http
+                if supplied in ("async", "both"):
+                    options["http_async_client"] = async_http
+                with patch(
+                    "langchain_azure_ai._resources.AIProjectClient"
+                ) as mock_project:
+                    mock_project.return_value.get_openai_client.return_value = (
+                        openai.OpenAI(
+                            api_key="".join(("un", "used")), base_url=_SERVICE_ENDPOINT
+                        )
+                    )
+                    m = AzureAIOpenAIApiChatModel(
+                        model="gpt-4o",
+                        use_responses_api=use_responses_api,
+                        default_headers={"X-Test": "1"},
+                        default_query={"foo": "bar"},
+                        **options,
+                        **_client_kwargs(case),
+                    )
+
+                if "http_client" in options:
+                    assert m.root_client._client is sync_http
+                    assert m.invoke("hi").text == "hello"
+                else:
+                    assert not isinstance(
+                        m.root_client._client._transport, httpx.MockTransport
+                    )
+                if "http_async_client" in options:
+                    assert m.root_async_client._client is async_http
+                    assert (await m.ainvoke("hi")).text == "hello"
+                else:
+                    assert not isinstance(
+                        m.root_async_client._client._transport, httpx.MockTransport
+                    )
+
+        assert len(requests) == len(options)
+        for request in requests:
+            assert request.headers["x-ms-useragent"] == "langchain-azure-ai"
+            assert request.headers["x-test"] == "1"
+            assert request.url.params["foo"] == "bar"
+            if case == "endpoint_key_api_version":
+                assert request.url.params["api-version"] == "2025-01-01"

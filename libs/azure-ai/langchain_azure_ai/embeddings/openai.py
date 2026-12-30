@@ -92,6 +92,8 @@ class AzureAIOpenAIApiEmbeddingsModel(OpenAIEmbeddings):
 
     All other keyword arguments accepted by
     :class:`langchain_openai.AzureOpenAIEmbeddings` are forwarded as-is.
+    Supply ``http_client`` and ``http_async_client`` separately to customize
+    the synchronous and asynchronous HTTP transports.
     """
 
     model_config = ConfigDict(
