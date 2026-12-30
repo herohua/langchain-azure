@@ -845,11 +845,12 @@ class AzureSearch(VectorStore):
             **kwargs: Additional keyword arguments.
 
         Returns:
-            bool: True if deletion is successful, False otherwise.
+            bool: True if the response is nonempty and every deletion succeeded.
+                False for empty IDs, an empty response, or a failed deletion.
         """
         if ids:
             res = self.client.delete_documents([{self._field_names.id: i} for i in ids])
-            return len(res) > 0
+            return len(res) > 0 and all(r.succeeded for r in res)
         else:
             return False
 
@@ -861,12 +862,13 @@ class AzureSearch(VectorStore):
             **kwargs: Additional keyword arguments.
 
         Returns:
-            bool: True if deletion is successful, False otherwise.
+            bool: True if the response is nonempty and every deletion succeeded.
+                False for empty IDs, an empty response, or a failed deletion.
         """
         if ids:
             documents_to_delete = [{self._field_names.id: i} for i in ids]
             res = await self.async_client.delete_documents(documents_to_delete)
-            return len(res) > 0
+            return len(res) > 0 and all(r.succeeded for r in res)
         else:
             return False
 

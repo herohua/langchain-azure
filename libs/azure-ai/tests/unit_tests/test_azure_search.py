@@ -142,6 +142,43 @@ def create_vector_store(
     )
 
 
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("ids", "statuses", "expected"),
+    [
+        (None, [], False),
+        ([], [], False),
+        (["one"], [], False),
+        (["one"], [True], True),
+        (["one", "two"], [True, True], True),
+        (["one"], [False], False),
+        (["one", "two"], [True, False], False),
+        (["one", "two"], [False, True], False),
+    ],
+)
+async def test_delete_results(
+    is_async: bool, ids: Optional[List[str]], statuses: List[bool], expected: bool
+) -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with patch.object(SearchIndexClient, "get_index", mock_default_index):
+        vector_store = create_vector_store()
+    results = [Mock(succeeded=status) for status in statuses]
+    delete = AsyncMock(return_value=results) if is_async else Mock(return_value=results)
+    client = vector_store.async_client if is_async else vector_store.client
+    with patch.object(client, "delete_documents", delete):
+        actual = (
+            await vector_store.adelete(ids) if is_async else vector_store.delete(ids)
+        )
+
+    assert actual is expected
+    if ids:
+        delete.assert_called_once_with([{"id": item} for item in ids])
+    else:
+        delete.assert_not_called()
+
+
 class EmptySearchResults:
     """Minimal sync search results stand-in for mocked semantic hybrid searches."""
 
