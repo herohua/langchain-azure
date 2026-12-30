@@ -62,6 +62,13 @@ This package includes:
 * **Using Microsoft Foundry Tools:** load managed project tools with `AzureAIProjectToolbox` or call Azure services such as Content Understanding and Document Intelligence with [Microsoft Foundry Tools](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/tools).
 * **Searching documents (vector store):** index and search documents with [Azure AI Search](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/vectorstores).
 
+When supplying document keys to `AzureSearch.from_embeddings()` or `afrom_embeddings()`,
+use `key_encoding="preserve"` to store keys as given or `key_encoding="base64"` to
+store URL-safe Base64 keys. Both explicit modes behave the same in sync and async
+calls. The deprecated `"legacy"` default keeps supplied keys as given in sync
+calls and encodes them in async calls. When updating a record, use the policy
+that matches its stored key.
+
 For more details and tutorials, see the [Microsoft Foundry development guide](https://aka.ms/azureai/langchain).
 
 <a id="microsoft-foundry-models"></a>

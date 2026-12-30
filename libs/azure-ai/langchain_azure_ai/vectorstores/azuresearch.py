@@ -1879,6 +1879,7 @@ class AzureSearch(VectorStore):
         azure_search_key: str = "",
         index_name: str = "langchain-index",
         fields: Optional[List[SearchField]] = None,
+        key_encoding: Literal["preserve", "base64", "legacy"] = "legacy",
         **kwargs: Any,
     ) -> AzureSearch:
         """Asynchronously create Azure Search vector store from text embeddings.
@@ -1891,10 +1892,18 @@ class AzureSearch(VectorStore):
             azure_search_key: Azure Search service API key.
             index_name: Name of the search index. Defaults to "langchain-index".
             fields: List of search fields to use for the index.
-            **kwargs: Additional keyword arguments.
+            key_encoding: How to store supplied keys: "preserve" keeps them as
+                given; "base64" URL-safe-base64-encodes them. The deprecated
+                default, "legacy", encodes supplied keys in this async method.
+                Generated keys are encoded in all modes.
+            **kwargs: Constructor options and optional document `keys` for upload.
 
         Returns:
             AzureSearch: The created vector store instance.
+
+        Raises:
+            ValueError: If text_embeddings is empty or key_encoding is unknown.
+            LangChainException: If an upload fails.
         """
         text_embeddings, first_text_embedding = _peek(text_embeddings)
         if first_text_embedding is None:
@@ -1911,7 +1920,10 @@ class AzureSearch(VectorStore):
             **kwargs,
         )
         await azure_search.aadd_embeddings(
-            text_embeddings, metadatas, keys=kwargs.get("keys")
+            text_embeddings,
+            metadatas,
+            keys=kwargs.get("keys"),
+            key_encoding=key_encoding,
         )
         return azure_search
 
@@ -1926,6 +1938,7 @@ class AzureSearch(VectorStore):
         azure_search_key: str = "",
         index_name: str = "langchain-index",
         fields: Optional[List[SearchField]] = None,
+        key_encoding: Literal["preserve", "base64", "legacy"] = "legacy",
         **kwargs: Any,
     ) -> AzureSearch:
         """Create Azure Search vector store from text embeddings.
@@ -1938,10 +1951,18 @@ class AzureSearch(VectorStore):
             azure_search_key: Azure Search service API key.
             index_name: Name of the search index. Defaults to "langchain-index".
             fields: List of search fields to use for the index.
-            **kwargs: Additional keyword arguments.
+            key_encoding: How to store supplied keys: "preserve" keeps them as
+                given; "base64" URL-safe-base64-encodes them. The deprecated
+                default, "legacy", keeps supplied keys as given in this sync
+                method. Generated keys are encoded in all modes.
+            **kwargs: Constructor options and optional document `keys` for upload.
 
         Returns:
             AzureSearch: The created vector store instance.
+
+        Raises:
+            ValueError: If text_embeddings is empty or key_encoding is unknown.
+            LangChainException: If an upload fails.
         """
         # Creating a new Azure Search instance
         text_embeddings, first_text_embedding = _peek(text_embeddings)
@@ -1958,7 +1979,12 @@ class AzureSearch(VectorStore):
             vector_search_dimensions=vector_search_dimensions,
             **kwargs,
         )
-        azure_search.add_embeddings(text_embeddings, metadatas, keys=kwargs.get("keys"))
+        azure_search.add_embeddings(
+            text_embeddings,
+            metadatas,
+            keys=kwargs.get("keys"),
+            key_encoding=key_encoding,
+        )
         return azure_search
 
     def as_retriever(self, **kwargs: Any) -> AzureSearchVectorStoreRetriever:  # type: ignore
