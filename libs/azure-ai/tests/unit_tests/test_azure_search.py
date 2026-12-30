@@ -914,6 +914,93 @@ _RETRIEVER_SEARCH_TYPES = [
 
 
 @pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize(
+    "method",
+    [
+        "vector_search",
+        "vector_search_with_score",
+        "similarity_search",
+        "similarity_search_with_score",
+    ],
+)
+def test_vector_only_search_forwards_options(method: str) -> None:
+    """Vector-only document and scored APIs preserve SDK search options."""
+    from azure.search.documents import SearchClient
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with (
+        patch.object(SearchClient, "search", return_value=[]) as search,
+        patch.object(SearchIndexClient, "get_index", mock_default_index),
+    ):
+        vector_store = create_vector_store()
+        kwargs = (
+            {"search_type": "similarity"} if method.startswith("similarity") else {}
+        )
+        getattr(vector_store, method)(
+            "hello world",
+            k=3,
+            filters="tenant eq 'a'",
+            vector_filter_mode="postFilter",
+            **kwargs,
+        )
+
+    search.assert_called_once()
+    options = search.call_args.kwargs
+    assert options.get("vector_filter_mode") == "postFilter"
+    assert options["filter"] == "tenant eq 'a'"
+    assert options["top"] == 3
+    assert options["vector_queries"][0].k_nearest_neighbors == 3
+    assert options["search_text"] == ""
+    assert "search_type" not in options
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize(
+    "method",
+    [
+        "avector_search",
+        "avector_search_with_score",
+        "asimilarity_search",
+        "asimilarity_search_with_score",
+    ],
+)
+async def test_async_vector_only_search_forwards_options(method: str) -> None:
+    """Async vector-only APIs preserve SDK options, filters, and result limits."""
+    from azure.search.documents.aio import SearchClient as AsyncSearchClient
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with (
+        patch.object(
+            AsyncSearchClient,
+            "search",
+            new_callable=AsyncMock,
+            return_value=EmptyAsyncSearchResults(),
+        ) as search,
+        patch.object(SearchIndexClient, "get_index", mock_default_index),
+    ):
+        vector_store = create_vector_store()
+        kwargs = (
+            {"search_type": "similarity"} if method.startswith("asimilarity") else {}
+        )
+        await getattr(vector_store, method)(
+            "hello world",
+            k=3,
+            filters="tenant eq 'a'",
+            vector_filter_mode="postFilter",
+            **kwargs,
+        )
+
+    search.assert_awaited_once()
+    options = search.call_args.kwargs
+    assert options.get("vector_filter_mode") == "postFilter"
+    assert options["filter"] == "tenant eq 'a'"
+    assert options["top"] == 3
+    assert options["vector_queries"][0].k_nearest_neighbors == 3
+    assert options["search_text"] == ""
+    assert "search_type" not in options
+
+
+@pytest.mark.requires("azure.search.documents")
 @pytest.mark.parametrize("search_type", _RETRIEVER_SEARCH_TYPES)
 @pytest.mark.parametrize("filter_param", ["filter", "filters"])
 def test_retriever_applies_filter(search_type: str, filter_param: str) -> None:
