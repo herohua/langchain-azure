@@ -413,47 +413,38 @@ class AzureAIContentUnderstandingLoader(BaseLoader):
             return self._bytes_source
         return None
 
-    def _start_analyze(self, client: ContentUnderstandingClient) -> Any:
-        """Start an analyze operation, choosing the optimal upload path.
+    def _prepare_analyze_request(self) -> tuple[str, Dict[str, Any]]:
+        """Choose the upload path and prepare its arguments.
 
         Uses ``begin_analyze_binary`` for local file / bytes inputs to
         avoid the ~33 % overhead of base64 encoding.  Falls back to
         ``begin_analyze`` (JSON body) when a URL is provided or when
         ``model_deployments`` is set (only supported on the JSON path).
         """
-        binary_data = self._get_binary_data()
-        if binary_data is not None and not self._model_deployments:
-            return client.begin_analyze_binary(
+        binary_data = None if self._model_deployments else self._get_binary_data()
+        if binary_data is not None:
+            return "begin_analyze_binary", dict(
                 analyzer_id=self._analyzer_id,
                 binary_input=binary_data,
                 content_range=self._content_range,
                 **self._analyze_kwargs,
             )
-        analysis_input = self._build_analysis_input()
-        return client.begin_analyze(
+        return "begin_analyze", dict(
             analyzer_id=self._analyzer_id,
-            inputs=[analysis_input],
+            inputs=[self._build_analysis_input()],
             model_deployments=self._model_deployments,
             **self._analyze_kwargs,
         )
 
+    def _start_analyze(self, client: ContentUnderstandingClient) -> Any:
+        """Start an analyze operation with the prepared request."""
+        method, kwargs = self._prepare_analyze_request()
+        return getattr(client, method)(**kwargs)
+
     async def _start_analyze_async(self, client: Any) -> Any:
         """Async version of :meth:`_start_analyze`."""
-        binary_data = self._get_binary_data()
-        if binary_data is not None and not self._model_deployments:
-            return await client.begin_analyze_binary(
-                analyzer_id=self._analyzer_id,
-                binary_input=binary_data,
-                content_range=self._content_range,
-                **self._analyze_kwargs,
-            )
-        analysis_input = self._build_analysis_input()
-        return await client.begin_analyze(
-            analyzer_id=self._analyzer_id,
-            inputs=[analysis_input],
-            model_deployments=self._model_deployments,
-            **self._analyze_kwargs,
-        )
+        method, kwargs = self._prepare_analyze_request()
+        return await getattr(client, method)(**kwargs)
 
     # ------------------------------------------------------------------
     # Result → Document mapping

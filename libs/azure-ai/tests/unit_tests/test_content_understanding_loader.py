@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any, Dict, List, Optional
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
 
 import pytest
 
@@ -1827,6 +1827,85 @@ class TestEndpointValidation:
 class TestModelDeployments:
     """Tests that model_deployments is forwarded to begin_analyze."""
 
+    @pytest.mark.parametrize("async_first", [False, True])
+    def test_file_deployments_read_once_in_both_load_modes(
+        self, async_first: bool
+    ) -> None:
+        loader = AzureAIContentUnderstandingLoader(
+            endpoint="https://test.ai.azure.com",
+            credential="key",
+            file_path="report.pdf",
+            analyzer_id="custom-analyzer",
+            content_range="1-3",
+            model_deployments={"model": "deployment"},
+            analyze_kwargs={"processing_location": "eu"},
+        )
+        result = _make_result([_make_document_content()])
+        sync_client = MagicMock()
+        sync_client.begin_analyze.return_value.result.return_value = result
+        sync_client.begin_analyze_binary.return_value.result.return_value = result
+        async_client = MagicMock()
+        async_poller = MagicMock()
+        async_poller.result = AsyncMock(return_value=result)
+        async_client.begin_analyze = AsyncMock(return_value=async_poller)
+        async_client.begin_analyze_binary = AsyncMock(return_value=async_poller)
+        async_client.close = AsyncMock()
+        payloads = []
+
+        cases = (
+            (
+                False,
+                sync_client,
+                "langchain_azure_ai.document_loaders.content_understanding"
+                ".ContentUnderstandingClient",
+            ),
+            (
+                True,
+                async_client,
+                "azure.ai.contentunderstanding.aio.ContentUnderstandingClient",
+            ),
+        )
+        for is_async, client, client_path in cases[:: -1 if async_first else 1]:
+            file_mock = mock_open(read_data=b"file content")
+            with (
+                patch(client_path, return_value=client),
+                patch("builtins.open", file_mock),
+            ):
+                if is_async:
+                    asyncio.run(loader.aload())
+                else:
+                    loader.load()
+            file_mock.assert_called_once_with("report.pdf", "rb")
+            file_mock().read.assert_called_once_with()
+            client.begin_analyze_binary.assert_not_called()
+            kwargs = client.begin_analyze.call_args.kwargs
+            analysis_input = kwargs["inputs"][0]
+            payloads.append(
+                (
+                    kwargs["analyzer_id"],
+                    analysis_input.url,
+                    analysis_input.data,
+                    analysis_input.content_range,
+                    kwargs["model_deployments"],
+                    kwargs["processing_location"],
+                )
+            )
+
+        assert (
+            payloads
+            == [
+                (
+                    "custom-analyzer",
+                    None,
+                    b"file content",
+                    "1-3",
+                    {"model": "deployment"},
+                    "eu",
+                )
+            ]
+            * 2
+        )
+
     @patch(
         "langchain_azure_ai.document_loaders.content_understanding"
         ".ContentUnderstandingClient"
@@ -1885,6 +1964,91 @@ class TestModelDeployments:
 
 class TestBinaryUploadPath:
     """Tests that binary inputs use begin_analyze_binary when possible."""
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(
+        "source,deployments,binary",
+        [
+            ("file", None, True),
+            ("file", {}, True),
+            ("file", {"model": "deployment"}, False),
+            ("bytes", None, True),
+            ("empty_bytes", {}, True),
+            ("bytes", {"model": "deployment"}, False),
+            ("url", None, False),
+            ("url", {}, False),
+            ("url", {"model": "deployment"}, False),
+        ],
+    )
+    def test_upload_routing_and_options(
+        self,
+        tmp_path: Any,
+        is_async: bool,
+        source: str,
+        deployments: Optional[Dict[str, str]],
+        binary: bool,
+    ) -> None:
+        test_file = tmp_path / "report.pdf"
+        test_file.write_bytes(b"file content")
+        sources: Dict[str, Dict[str, Any]] = {
+            "file": {"file_path": str(test_file)},
+            "bytes": {"bytes_source": b"file content"},
+            "empty_bytes": {"bytes_source": b""},
+            "url": {"url": "https://example.com/report.pdf"},
+        }
+        loader = AzureAIContentUnderstandingLoader(
+            endpoint="https://test.ai.azure.com",
+            credential="key",
+            analyzer_id="custom-analyzer",
+            content_range="1-3",
+            model_deployments=deployments,
+            analyze_kwargs={"processing_location": "eu"},
+            **sources[source],
+        )
+        result = _make_result([_make_document_content()])
+        client = MagicMock()
+        if is_async:
+            poller = MagicMock()
+            poller.result = AsyncMock(return_value=result)
+            client.begin_analyze = AsyncMock(return_value=poller)
+            client.begin_analyze_binary = AsyncMock(return_value=poller)
+            client.close = AsyncMock()
+            client_path = "azure.ai.contentunderstanding.aio.ContentUnderstandingClient"
+        else:
+            poller = MagicMock()
+            poller.result.return_value = result
+            client.begin_analyze.return_value = poller
+            client.begin_analyze_binary.return_value = poller
+            client_path = (
+                "langchain_azure_ai.document_loaders.content_understanding"
+                ".ContentUnderstandingClient"
+            )
+        with patch(client_path, return_value=client):
+            if is_async:
+                asyncio.run(loader.aload())
+            else:
+                loader.load()
+
+        selected = client.begin_analyze_binary if binary else client.begin_analyze
+        other = client.begin_analyze if binary else client.begin_analyze_binary
+        selected.assert_called_once()
+        other.assert_not_called()
+        kwargs = selected.call_args.kwargs
+        assert kwargs["analyzer_id"] == "custom-analyzer"
+        assert kwargs["processing_location"] == "eu"
+        if binary:
+            assert kwargs["binary_input"] == (
+                b"" if source == "empty_bytes" else b"file content"
+            )
+            assert kwargs["content_range"] == "1-3"
+        else:
+            analysis_input = kwargs["inputs"][0]
+            assert analysis_input.url == (
+                "https://example.com/report.pdf" if source == "url" else None
+            )
+            assert analysis_input.data == (None if source == "url" else b"file content")
+            assert analysis_input.content_range == "1-3"
+            assert kwargs["model_deployments"] == deployments
 
     @patch(
         "langchain_azure_ai.document_loaders.content_understanding"
