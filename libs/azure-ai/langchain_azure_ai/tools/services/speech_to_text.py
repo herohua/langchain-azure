@@ -42,6 +42,9 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
     ``project_endpoint`` parameter (or ``AZURE_AI_PROJECT_ENDPOINT`` env var)
     to resolve the endpoint automatically from an Azure AI Foundry project.
 
+    Remote audio is downloaded to a temporary file that is removed after
+    transcription or an error. Local audio files are left untouched.
+
     .. tip::
 
         The endpoint URL for a regional Speech resource follows the pattern
@@ -119,10 +122,13 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
         name = url.split("?")[0].rstrip("/").split("/")[-1]
         suffix = ("." + name.rsplit(".", 1)[-1]) if "." in name else ".audio"
         fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-        os.close(fd)
-        with urllib.request.urlopen(url) as response:  # noqa: S310
-            with open(tmp_path, "wb") as f:
-                f.write(response.read())
+        try:
+            with os.fdopen(fd, "wb") as f:
+                with urllib.request.urlopen(url) as response:  # noqa: S310
+                    f.write(response.read())
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
         return tmp_path
 
     def _continuous_recognize(self, speech_recognizer: Any) -> str:
@@ -154,18 +160,18 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
     def _speech_to_text(self, audio_path: str) -> str:
         """Transcribe *audio_path* (local file or URL) to text."""
         src_type = self._detect_source_type(audio_path)
-        if src_type == "local":
-            audio_config = speechsdk.AudioConfig(filename=audio_path)
-        else:
-            tmp_path = self._download_audio(audio_path)
-            audio_config = speechsdk.AudioConfig(filename=tmp_path)
-
-        self._speech_config.speech_recognition_language = self.speech_language
-        speech_recognizer = speechsdk.SpeechRecognizer(
-            speech_config=self._speech_config,
-            audio_config=audio_config,
-        )
-        return self._continuous_recognize(speech_recognizer)
+        tmp_path = self._download_audio(audio_path) if src_type == "remote" else None
+        try:
+            audio_config = speechsdk.AudioConfig(filename=tmp_path or audio_path)
+            self._speech_config.speech_recognition_language = self.speech_language
+            speech_recognizer = speechsdk.SpeechRecognizer(
+                speech_config=self._speech_config,
+                audio_config=audio_config,
+            )
+            return self._continuous_recognize(speech_recognizer)
+        finally:
+            if tmp_path is not None:
+                os.unlink(tmp_path)
 
     def _run(
         self,
