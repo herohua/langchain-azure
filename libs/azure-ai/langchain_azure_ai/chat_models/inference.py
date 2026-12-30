@@ -122,6 +122,9 @@ def to_inference_message(
 ) -> List[ChatRequestMessage]:
     """Converts a sequence of `BaseMessage` to `ChatRequestMessage`.
 
+    Generic `ChatMessage` roles are preserved, and message content is normalized
+    for the Azure AI Inference API.
+
     Args:
         messages (Sequence[BaseMessage]): The messages to convert.
 
@@ -133,7 +136,7 @@ def to_inference_message(
         message_dict: Dict[str, Any] = {}
         if isinstance(m, ChatMessage):
             message_dict = {
-                "role": m.type,
+                "role": m.role,
                 "content": _convert_message_content(m.content),
             }
         elif isinstance(m, HumanMessage):

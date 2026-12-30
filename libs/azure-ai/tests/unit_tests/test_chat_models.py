@@ -538,10 +538,31 @@ def test_to_inference_message_multiple_messages_list_content() -> None:
     assert result[1]["content"] == "user question"
 
 
-def test_to_inference_message_chat_message_list_content() -> None:
-    """ChatMessage list content is normalised."""
-    msgs = to_inference_message([ChatMessage(role="user", content=["hello"])])
-    assert msgs[0]["content"] == [{"type": "text", "text": "hello"}]
+@pytest.mark.parametrize("role", ["user", "system"])
+@pytest.mark.parametrize(
+    ("content", "expected_content"),
+    [
+        ("hello", "hello"),
+        (["hello"], [{"type": "text", "text": "hello"}]),
+        (
+            ["hello", {"text": "world"}, {"type": "text", "text": "!"}],
+            [
+                {"type": "text", "text": "hello"},
+                {"type": "text", "text": "world"},
+                {"type": "text", "text": "!"},
+            ],
+        ),
+    ],
+)
+def test_to_inference_message_chat_message_role_and_content(
+    role: str,
+    content: str | list[str | dict[str, Any]],
+    expected_content: str | list[dict[str, Any]],
+) -> None:
+    """ChatMessage roles are preserved while content is normalised."""
+    msgs = to_inference_message([ChatMessage(role=role, content=content)])
+    assert msgs[0]["role"] == role
+    assert msgs[0]["content"] == expected_content
 
 
 def test_identifying_params_keep_zero_values() -> None:
@@ -584,6 +605,56 @@ def test_identifying_params_omit_unset_values() -> None:
 
 class _StopCall(Exception):
     """Raised by the fake client once the request kwargs were captured."""
+
+
+@pytest.mark.parametrize("path", ["generate", "agenerate", "stream", "astream"])
+def test_chat_message_roles_reach_sdk_request(path: str) -> None:
+    """Sync, async and streaming requests preserve generic message roles."""
+    with mock.patch(
+        "langchain_azure_ai.chat_models.inference.ChatCompletionsClient", autospec=True
+    ):
+        llm = AzureAIChatCompletionsModel(
+            endpoint="https://my-endpoint.inference.ai.azure.com",
+            credential="my-api-key",
+            model="my-model",
+        )
+
+    captured: dict[str, Any] = {}
+
+    def fake_complete(**kwargs: Any) -> None:
+        captured.update(kwargs)
+        raise _StopCall
+
+    async def fake_acomplete(**kwargs: Any) -> None:
+        fake_complete(**kwargs)
+
+    llm._client = mock.Mock(complete=fake_complete)
+    llm._async_client = mock.Mock(complete=fake_acomplete)
+    messages: list[BaseMessage] = [
+        ChatMessage(role="system", content="be helpful"),
+        ChatMessage(role="user", content=["hello", {"text": "world"}]),
+    ]
+
+    async def run_async() -> None:
+        if path == "agenerate":
+            await llm._agenerate(messages)
+        else:
+            async for _ in llm._astream(messages):
+                pass
+
+    with pytest.raises(_StopCall):
+        if path == "generate":
+            llm._generate(messages)
+        elif path == "stream":
+            list(llm._stream(messages))
+        else:
+            asyncio.run(run_async())
+
+    assert [message["role"] for message in captured["messages"]] == ["system", "user"]
+    assert [message["content"] for message in captured["messages"]] == [
+        "be helpful",
+        [{"type": "text", "text": "hello"}, {"type": "text", "text": "world"}],
+    ]
 
 
 @pytest.mark.parametrize("path", ["generate", "agenerate", "stream", "astream"])
