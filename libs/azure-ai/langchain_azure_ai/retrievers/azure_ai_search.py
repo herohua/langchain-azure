@@ -126,9 +126,9 @@ class AzureAISearchRetriever(BaseRetriever):
     """Number of results to retrieve across pages. Set to None to retrieve all
     results, following continuations until exhausted. A positive limit stops
     paging as soon as that many results have been retrieved. A continuation
-    that repeats a previously requested URL raises ValueError before its page
-    is counted. Continuations must use absolute URLs on the configured HTTPS
-    origin; invalid destinations raise ValueError. HTTP redirects are not
+    that repeats a previously requested URL raises ValueError only if more
+    results are needed. Continuations must use absolute URLs on the configured
+    HTTPS origin; invalid destinations raise ValueError. HTTP redirects are not
     followed and raise a search-request error."""
     filter: Optional[str] = None
     """OData $filter expression to apply to the search query."""
@@ -246,7 +246,6 @@ class AzureAISearchRetriever(BaseRetriever):
                     raise Exception(f"Error in search request: {response}")
                 response_json = json.loads(response.text)
                 search_url = response_json.get("@odata.nextLink")
-                self._reject_repeated_continuation(search_url, requested_urls)
                 results.extend(response_json["value"])
                 if (
                     self.top_k is not None
@@ -254,6 +253,7 @@ class AzureAISearchRetriever(BaseRetriever):
                     and len(results) >= self.top_k
                 ):
                     return results[: self.top_k]
+                self._reject_repeated_continuation(search_url, requested_urls)
 
         return results
 
@@ -280,10 +280,10 @@ class AzureAISearchRetriever(BaseRetriever):
                     raise Exception(f"Error in search request: {response.status}")
                 response_json = await response.json()
             search_url = response_json.get("@odata.nextLink")
-            self._reject_repeated_continuation(search_url, requested_urls)
             results.extend(response_json["value"])
             if self.top_k is not None and self.top_k > 0 and len(results) >= self.top_k:
                 return results[: self.top_k]
+            self._reject_repeated_continuation(search_url, requested_urls)
 
         return results
 

@@ -236,7 +236,7 @@ async def test_ainvoke_follows_continuation_until_limit(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("top_k", [None, 4])
+@pytest.mark.parametrize("top_k", [None, 6])
 @pytest.mark.parametrize("repeated_page", [0, 1], ids=["cycle", "self-loop"])
 async def test_invoke_rejects_repeated_continuation(
     asynchronous: bool,
@@ -262,6 +262,59 @@ async def test_invoke_rejects_repeated_continuation(
             ]
             retriever.invoke("cats")
 
+    requests = session.get if asynchronous else sync_request
+    assert requests.call_count == 3
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("top_k", [4, 5])
+@pytest.mark.parametrize("repeated_page", [0, 1], ids=["cycle", "self-loop"])
+async def test_invoke_returns_satisfied_limit_before_repeated_continuation(
+    asynchronous: bool,
+    top_k: int,
+    repeated_page: int,
+    sync_request: MagicMock,
+) -> None:
+    first, second, last = search_pages()
+    repeated = deepcopy((first, second)[repeated_page])
+    repeated["value"] = [
+        {"id": "4", "content": "fourth"},
+        {"id": "5", "content": "fifth"},
+    ]
+    pages = [first, second, repeated, last]
+    retriever = make_retriever()
+    retriever.top_k = top_k
+    if asynchronous:
+        session_cm, session = make_async_session(200, first)
+        session.get.side_effect = [
+            make_async_session(200, page)[1].get.return_value for page in pages
+        ]
+        with patch("aiohttp.ClientSession", return_value=session_cm):
+            try:
+                docs = await retriever.ainvoke("cats")
+            except ValueError as error:
+                raise AssertionError(
+                    f"Expected {top_k} documents; actual ValueError: {error}"
+                ) from error
+    else:
+        sync_request.side_effect = [
+            MagicMock(status_code=200, text=json.dumps(page)) for page in pages
+        ]
+        try:
+            docs = retriever.invoke("cats")
+        except ValueError as error:
+            raise AssertionError(
+                f"Expected {top_k} documents; actual ValueError: {error}"
+            ) from error
+
+    assert [doc.page_content for doc in docs] == [
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+    ][:top_k]
+    assert [doc.metadata["id"] for doc in docs] == [str(i + 1) for i in range(top_k)]
     requests = session.get if asynchronous else sync_request
     assert requests.call_count == 3
 
