@@ -1,6 +1,7 @@
 """Unit tests for AzureAISearchRetriever."""
 
 import json
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -13,6 +14,12 @@ def make_retriever(filter: str | None = None) -> AzureAISearchRetriever:
     return AzureAISearchRetriever(
         service_name="my-svc", index_name="my-index", api_key="k", filter=filter
     )
+
+
+@pytest.fixture
+def sync_request() -> Iterator[MagicMock]:
+    with patch("requests.Session.request", autospec=True) as request:
+        yield request
 
 
 def test_build_search_url_preserves_query_with_ampersand() -> None:
@@ -54,17 +61,18 @@ def test_build_search_url_encodes_filter() -> None:
     assert query_params["$filter"] == ["category eq 'clothing & shoes'"]
 
 
-def test_get_relevant_documents_sends_full_query() -> None:
+def test_get_relevant_documents_sends_full_query(sync_request: MagicMock) -> None:
     response = MagicMock(status_code=200)
     response.text = json.dumps(
         {"value": [{"id": "1", "content": "hello world", "score": 0.9}]}
     )
 
-    with patch("requests.get", return_value=response) as mock_get:
-        retriever = make_retriever()
-        docs = retriever._get_relevant_documents("cats & dogs", run_manager=MagicMock())
+    sync_request.return_value = response
+    retriever = make_retriever()
+    docs = retriever._get_relevant_documents("cats & dogs", run_manager=MagicMock())
 
-    sent_url = mock_get.call_args.args[0]
+    request = sync_request.call_args
+    sent_url = request.kwargs.get("url") or request.args[2]
     query_params = parse_qs(urlparse(sent_url).query)
     assert query_params["search"] == ["cats & dogs"]
     assert len(docs) == 1
@@ -106,13 +114,13 @@ async def test_aget_relevant_documents_sends_full_query() -> None:
     assert docs[0].page_content == "hello world"
 
 
-def test_get_relevant_documents_raises_on_error_status() -> None:
+def test_get_relevant_documents_raises_on_error_status(sync_request: MagicMock) -> None:
     response = MagicMock(status_code=403)
     response.text = json.dumps({"error": {"message": "Access denied"}})
 
-    with patch("requests.get", return_value=response):
-        with pytest.raises(Exception, match="Error in search request"):
-            make_retriever()._get_relevant_documents("cats", run_manager=MagicMock())
+    sync_request.return_value = response
+    with pytest.raises(Exception, match="Error in search request"):
+        make_retriever()._get_relevant_documents("cats", run_manager=MagicMock())
 
 
 async def test_aget_relevant_documents_raises_on_error_status() -> None:
@@ -160,24 +168,28 @@ def search_pages() -> list[dict]:
     ],
 )
 def test_invoke_follows_continuation_until_limit(
-    top_k: int | None, contents: list[str], request_count: int
+    top_k: int | None, contents: list[str], request_count: int, sync_request: MagicMock
 ) -> None:
-    responses = [
+    sync_request.side_effect = [
         MagicMock(status_code=200, text=json.dumps(page)) for page in search_pages()
     ]
     retriever = make_retriever()
     retriever.top_k = top_k
 
-    with patch("requests.get", side_effect=responses) as mock_get:
+    with patch("requests.Session.close", autospec=True) as mock_close:
         docs = retriever.invoke("cats")
 
     assert [doc.page_content for doc in docs] == contents
     assert [doc.metadata["id"] for doc in docs] == [
         str(i + 1) for i in range(len(contents))
     ]
-    assert mock_get.call_count == request_count
-    for request, page in zip(mock_get.call_args_list[1:], search_pages()):
-        assert request.args[0] == page["@odata.nextLink"]
+    assert sync_request.call_count == request_count
+    sessions = {request.args[0] for request in sync_request.call_args_list}
+    assert len(sessions) == 1
+    assert mock_close.call_count == 1
+    assert mock_close.call_args.args[0] in sessions
+    for request, page in zip(sync_request.call_args_list[1:], search_pages()):
+        assert (request.kwargs.get("url") or request.args[2]) == page["@odata.nextLink"]
         assert request.kwargs["headers"] == retriever._headers
 
 
@@ -221,14 +233,17 @@ async def test_ainvoke_follows_continuation_until_limit(
         assert request.kwargs["headers"] == retriever._headers
 
 
-def test_invoke_raises_on_continuation_error() -> None:
-    responses = [
+def test_invoke_raises_on_continuation_error(sync_request: MagicMock) -> None:
+    sync_request.side_effect = [
         MagicMock(status_code=200, text=json.dumps(search_pages()[0])),
         MagicMock(status_code=403),
     ]
-    with patch("requests.get", side_effect=responses):
+    with patch("requests.Session.close", autospec=True) as mock_close:
         with pytest.raises(Exception, match="Error in search request"):
             make_retriever().invoke("cats")
+
+    assert mock_close.call_count == 1
+    assert mock_close.call_args.args[0] is sync_request.call_args.args[0]
 
 
 @pytest.mark.parametrize("reuse_session", [False, True])
@@ -267,21 +282,23 @@ UNSAFE_NEXT_PAGE_URLS = [
 
 @pytest.mark.parametrize("next_url", UNSAFE_NEXT_PAGE_URLS)
 @pytest.mark.parametrize("use_token", [False, True])
-def test_invoke_rejects_unsafe_continuation(next_url: str, use_token: bool) -> None:
+def test_invoke_rejects_unsafe_continuation(
+    next_url: str, use_token: bool, sync_request: MagicMock
+) -> None:
     page = {"value": [], "@odata.nextLink": next_url}
     response = MagicMock(status_code=200, text=json.dumps(page))
     retriever = make_retriever()
     if use_token:
         retriever.azure_ad_token = str(123)
 
-    with patch(
-        "requests.get",
-        side_effect=[response, MagicMock(status_code=200, text='{"value": []}')],
-    ) as mock_get:
-        with pytest.raises(ValueError, match="configured HTTPS origin"):
-            retriever.invoke("cats")
+    sync_request.side_effect = [
+        response,
+        MagicMock(status_code=200, text='{"value": []}'),
+    ]
+    with pytest.raises(ValueError, match="configured HTTPS origin"):
+        retriever.invoke("cats")
 
-    assert mock_get.call_count == 1
+    assert sync_request.call_count == 1
 
 
 @pytest.mark.parametrize("next_url", UNSAFE_NEXT_PAGE_URLS)
@@ -311,7 +328,9 @@ async def test_ainvoke_rejects_unsafe_continuation(
 
 
 @pytest.mark.parametrize("on_continuation", [False, True])
-def test_invoke_rejects_redirect_without_following(on_continuation: bool) -> None:
+def test_invoke_rejects_redirect_without_following(
+    on_continuation: bool, sync_request: MagicMock
+) -> None:
     responses = [
         MagicMock(status_code=302, headers={"Location": "https://other.example"})
     ]
@@ -320,12 +339,12 @@ def test_invoke_rejects_redirect_without_following(on_continuation: bool) -> Non
             0, MagicMock(status_code=200, text=json.dumps(search_pages()[0]))
         )
 
-    with patch("requests.get", side_effect=responses) as mock_get:
-        with pytest.raises(Exception, match="Error in search request"):
-            make_retriever().invoke("cats")
+    sync_request.side_effect = responses
+    with pytest.raises(Exception, match="Error in search request"):
+        make_retriever().invoke("cats")
 
-    assert mock_get.call_count == len(responses)
-    for request in mock_get.call_args_list:
+    assert sync_request.call_count == len(responses)
+    for request in sync_request.call_args_list:
         assert request.kwargs.get("allow_redirects") is False
 
 
@@ -371,7 +390,7 @@ async def test_ainvoke_rejects_redirect_without_following(
 )
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_invoke_accepts_same_https_origin(
-    service_name: str, next_url: str, asynchronous: bool
+    service_name: str, next_url: str, asynchronous: bool, sync_request: MagicMock
 ) -> None:
     pages: list[dict] = [
         {"value": [], "@odata.nextLink": next_url},
@@ -388,12 +407,12 @@ async def test_invoke_accepts_same_https_origin(
             docs = await retriever.ainvoke("cats")
         assert session.get.call_args_list[1].args[0] == next_url
     else:
-        responses = [
+        sync_request.side_effect = [
             MagicMock(status_code=200, text=json.dumps(page)) for page in pages
         ]
-        with patch("requests.get", side_effect=responses) as mock_get:
-            docs = retriever.invoke("cats")
-        assert mock_get.call_args_list[1].args[0] == next_url
+        docs = retriever.invoke("cats")
+        request = sync_request.call_args_list[1]
+        assert (request.kwargs.get("url") or request.args[2]) == next_url
 
     assert [doc.page_content for doc in docs] == ["second"]
 
@@ -407,18 +426,15 @@ async def test_invoke_accepts_same_https_origin(
 )
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_invoke_rejects_unsafe_initial_url(
-    initial_url: str, asynchronous: bool
+    initial_url: str, asynchronous: bool, sync_request: MagicMock
 ) -> None:
     retriever = make_retriever()
     session_cm, session = make_async_session(200, {"value": []})
+    sync_request.return_value = MagicMock(status_code=200, text='{"value": []}')
     with (
         patch.object(
             AzureAISearchRetriever, "_build_search_url", return_value=initial_url
         ),
-        patch(
-            "requests.get",
-            return_value=MagicMock(status_code=200, text='{"value": []}'),
-        ) as mock_get,
         patch("aiohttp.ClientSession", return_value=session_cm),
     ):
         with pytest.raises(ValueError, match="configured HTTPS origin"):
@@ -427,5 +443,5 @@ async def test_invoke_rejects_unsafe_initial_url(
             else:
                 retriever.invoke("cats")
 
-    mock_get.assert_not_called()
+    sync_request.assert_not_called()
     session.get.assert_not_called()

@@ -225,18 +225,23 @@ class AzureAISearchRetriever(BaseRetriever):
         initial_url = self._build_search_url(query)
         search_url = initial_url
         results: List[dict] = []
-        while search_url:
-            self._validate_search_url(search_url, initial_url)
-            response = requests.get(
-                search_url, headers=self._headers, allow_redirects=False
-            )
-            if response.status_code != 200:
-                raise Exception(f"Error in search request: {response}")
-            response_json = json.loads(response.text)
-            results.extend(response_json["value"])
-            if self.top_k is not None and self.top_k > 0 and len(results) >= self.top_k:
-                return results[: self.top_k]
-            search_url = response_json.get("@odata.nextLink")
+        with requests.Session() as session:
+            while search_url:
+                self._validate_search_url(search_url, initial_url)
+                response = session.get(
+                    search_url, headers=self._headers, allow_redirects=False
+                )
+                if response.status_code != 200:
+                    raise Exception(f"Error in search request: {response}")
+                response_json = json.loads(response.text)
+                results.extend(response_json["value"])
+                if (
+                    self.top_k is not None
+                    and self.top_k > 0
+                    and len(results) >= self.top_k
+                ):
+                    return results[: self.top_k]
+                search_url = response_json.get("@odata.nextLink")
 
         return results
 
