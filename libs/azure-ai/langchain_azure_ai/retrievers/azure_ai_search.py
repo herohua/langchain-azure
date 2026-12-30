@@ -69,6 +69,10 @@ class AzureAISearchRetriever(BaseRetriever):
     retriever.invoke("here is my unstructured query string")
     ```
 
+    Async HTTP status errors report the numeric status without request or
+    response details. An unexpected response media type raises `ValueError`
+    without those details when decoding JSON.
+
     **Use within a chain:**
 
     ```python
@@ -263,22 +267,37 @@ class AzureAISearchRetriever(BaseRetriever):
                 return await self._asearch_with_session(query, session)
         return await self._asearch_with_session(query, self.aiosession)
 
-    async def _asearch_with_session(
-        self, query: str, session: aiohttp.ClientSession
-    ) -> List[dict]:
-        initial_url = self._build_search_url(query)
-        search_url = initial_url
-        results: List[dict] = []
-        requested_urls: set[str] = set()
-        while search_url:
-            self._validate_search_url(search_url, initial_url)
-            requested_urls.add(search_url)
+    async def _aget_search_page(
+        self, search_url: str, session: aiohttp.ClientSession
+    ) -> dict[str, Any]:
+        try:
             async with session.get(
                 search_url, headers=self._headers, allow_redirects=False
             ) as response:
                 if response.status != 200:
                     raise Exception(f"Error in search request: {response.status}")
-                response_json = await response.json()
+                return await response.json()
+        except aiohttp.ContentTypeError:
+            error: Exception = ValueError(
+                "Error decoding search response: expected JSON content."
+            )
+        except aiohttp.ClientResponseError as exc:
+            error = Exception(f"Error in search request: {exc.status}")
+
+        # Raise outside the handlers to avoid chaining credential-bearing errors.
+        raise error
+
+    async def _asearch_with_session(
+        self, query: str, session: aiohttp.ClientSession
+    ) -> List[dict]:
+        initial_url = self._build_search_url(query)
+        search_url: str | None = initial_url
+        results: List[dict] = []
+        requested_urls: set[str] = set()
+        while search_url:
+            self._validate_search_url(search_url, initial_url)
+            requested_urls.add(search_url)
+            response_json = await self._aget_search_page(search_url, session)
             search_url = response_json.get("@odata.nextLink")
             results.extend(response_json["value"])
             if self.top_k is not None and self.top_k > 0 and len(results) >= self.top_k:

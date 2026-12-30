@@ -1,13 +1,16 @@
 """Unit tests for AzureAISearchRetriever."""
 
+import asyncio
 import json
 from collections.abc import Iterator
 from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import pytest
-from aiohttp import ClientResponse
+from aiohttp import ClientResponse, ClientSession
+from aiohttp.client_proto import ResponseHandler
 
 from langchain_azure_ai.retrievers.azure_ai_search import AzureAISearchRetriever
 
@@ -371,6 +374,87 @@ async def test_ainvoke_continuation_error_reports_status_without_response_detail
             await make_retriever().ainvoke("cats")
 
     assert str(error.value) == f"Error in search request: {status}"
+
+
+@pytest.mark.parametrize(
+    ("raise_for_status", "status", "content_type", "expected_type", "expected_message"),
+    [
+        (
+            True,
+            "403 Forbidden",
+            "application/json",
+            Exception,
+            "Error in search request: 403",
+        ),
+        (
+            False,
+            "200 OK",
+            "text/plain",
+            ValueError,
+            "Error decoding search response: expected JSON content.",
+        ),
+    ],
+    ids=["auto-raise", "wrong-content-type"],
+)
+async def test_ainvoke_sanitizes_aiohttp_continuation_errors(
+    raise_for_status: bool,
+    status: str,
+    content_type: str,
+    expected_type: type[Exception],
+    expected_message: str,
+) -> None:
+    retriever = make_retriever()
+    retriever.api_key = uuid4().hex
+    loop = asyncio.get_running_loop()
+    pages = iter(
+        [
+            ("200 OK", "application/json", json.dumps(search_pages()[0]).encode()),
+            (status, content_type, b"{}"),
+        ]
+    )
+
+    def connect(*args: object, **kwargs: object) -> ResponseHandler:
+        page_status, page_type, body = next(pages)
+        protocol = ResponseHandler(loop)
+        transport = MagicMock(spec=asyncio.Transport)
+        transport.is_closing.return_value = False
+        protocol.connection_made(transport)
+        response = (
+            f"HTTP/1.1 {page_status}\r\n"
+            f"Content-Type: {page_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+        loop.call_soon(protocol.data_received, response)
+        return protocol
+
+    with (
+        patch(
+            "aiohttp.TCPConnector._create_connection",
+            autospec=True,
+            side_effect=connect,
+        ) as create_connection,
+        pytest.raises(Exception) as caught,
+    ):
+        if raise_for_status:
+            async with ClientSession(raise_for_status=True) as session:
+                retriever.aiosession = session
+                await retriever.ainvoke("cats")
+        else:
+            await retriever.ainvoke("cats")
+
+    assert create_connection.call_count == 2
+    request = create_connection.call_args.args[1]
+    assert str(request.url) == NEXT_PAGE_URL
+
+    error = caught.value
+    observed = (type(error).__name__, retriever.api_key in repr(error))
+    assert observed == (expected_type.__name__, False)
+    safe_message = str(error) == expected_message
+    safe_repr = repr(error) == f"{expected_type.__name__}({expected_message!r})"
+    assert safe_message and safe_repr, "The error must contain the sanitized message."
+    chained_types = (type(error.__cause__).__name__, type(error.__context__).__name__)
+    assert chained_types == ("NoneType", "NoneType")
 
 
 UNSAFE_NEXT_PAGE_URLS = [
