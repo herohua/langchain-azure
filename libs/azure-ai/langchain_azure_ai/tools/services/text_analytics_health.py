@@ -26,7 +26,15 @@ logger = logging.getLogger(__name__)
 
 
 class AzureAITextAnalyticsHealthTool(BaseTool, AIServicesService):
-    """Tool that queries the Azure AI Text Analytics for Health API."""
+    """Tool that queries the Azure AI Text Analytics for Health API.
+
+    Successful analysis returns a formatted healthcare entity list, including
+    an empty list when no entities are found.
+
+    Raises:
+        RuntimeError: If analysis fails, including a document-level service error.
+            Document errors include the service error code and message.
+    """
 
     _client: TextAnalyticsClient = PrivateAttr()  # pyright: ignore[reportUndefinedVariable]
 
@@ -76,7 +84,13 @@ class AzureAITextAnalyticsHealthTool(BaseTool, AIServicesService):
 
         res_dict = {}
 
-        docs = [doc for doc in result if not doc.is_error]
+        docs = []
+        for doc in result:
+            if doc.is_error:
+                raise ValueError(
+                    f"Document {doc.id} failed ({doc.error.code}): {doc.error.message}"
+                )
+            docs.append(doc)
 
         if docs is not None:
             res_dict["entities"] = [
