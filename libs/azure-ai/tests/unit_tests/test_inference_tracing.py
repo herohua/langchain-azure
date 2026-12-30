@@ -53,6 +53,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
 )
 from opentelemetry.trace.status import StatusCode  # noqa: E402
 
+import langchain_azure_ai.callbacks.tracers._usage as usage_parser  # noqa: E402
 import langchain_azure_ai.callbacks.tracers.inference_tracing as tracing  # noqa: E402
 
 
@@ -946,7 +947,7 @@ def test_coerce_token_value_handles_nested_structures() -> None:
         {"values": [1, {"token_count": "3"}]},
         [None, 4],
     ]
-    assert tracing._coerce_token_value(nested) == 10
+    assert usage_parser._coerce_token_value(nested) == 10
 
 
 def test_normalize_bedrock_usage_dict_infers_totals() -> None:
@@ -954,7 +955,7 @@ def test_normalize_bedrock_usage_dict_infers_totals() -> None:
         "inputTokens": ["2", "1"],
         "outputTokenCount": {"value": 5},
     }
-    normalized = tracing._normalize_bedrock_usage_dict(usage)
+    normalized = usage_parser._normalize_bedrock_usage_dict(usage)
     assert normalized == {
         "prompt_tokens": 3,
         "completion_tokens": 5,
@@ -962,9 +963,51 @@ def test_normalize_bedrock_usage_dict_infers_totals() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("input_key", "output_key", "total_key"),
+    [
+        ("prompt_tokens", "completion_tokens", "total_tokens"),
+        ("input_tokens", "output_tokens", "totalTokens"),
+        ("inputTokens", "outputTokens", "totalTokenCount"),
+        ("inputTokenCount", "outputTokenCount", "total_tokens"),
+        ("promptTokenCount", "completionTokenCount", "totalTokens"),
+    ],
+)
+def test_usage_aliases(input_key: str, output_key: str, total_key: str) -> None:
+    payload = {input_key: "2", output_key: "3", total_key: "9"}
+    assert usage_parser._extract_usage_tokens(payload) == (2, 3, 9)
+    assert usage_parser._normalize_bedrock_usage_dict(payload) == {
+        "prompt_tokens": 2,
+        "completion_tokens": 3,
+        "total_tokens": 9,
+    }
+
+
+def test_usage_invalid_alias_precedence_differs_by_parser() -> None:
+    payload = {
+        "prompt_tokens": "invalid",
+        "input_tokens": "2",
+        "completion_tokens": None,
+        "output_tokens": "3",
+        "total_tokens": "invalid",
+        "totalTokens": "9",
+    }
+    assert usage_parser._extract_usage_tokens(payload) == (None, None, None)
+    assert usage_parser._normalize_bedrock_usage_dict(payload) == {
+        "prompt_tokens": 2,
+        "completion_tokens": 3,
+        "total_tokens": 9,
+    }
+    assert usage_parser._extract_usage_tokens(SimpleNamespace(**payload)) == (
+        None,
+        3,
+        None,
+    )
+
+
 def test_normalize_bedrock_metrics_handles_missing_total() -> None:
     metrics = {"inputTokenCount": 2, "outputTokenCount": {"values": [1, 1]}}
-    normalized = tracing._normalize_bedrock_metrics(metrics)
+    normalized = usage_parser._normalize_bedrock_metrics(metrics)
     assert normalized == {
         "prompt_tokens": 2,
         "completion_tokens": 2,
@@ -982,7 +1025,7 @@ def test_collect_usage_from_generations_reads_generation_info() -> None:
             }
         },
     )
-    usage = tracing._collect_usage_from_generations([generation])
+    usage = usage_parser._collect_usage_from_generations([generation])
     assert usage == {
         "prompt_tokens": 3,
         "completion_tokens": 4,
@@ -999,7 +1042,7 @@ def test_resolve_usage_from_llm_output_prefers_bedrock_metrics() -> None:
         "token_usage": {"prompt_tokens": 1},
     }
     input_tokens, output_tokens, total_tokens, normalized, should_attach = (
-        tracing._resolve_usage_from_llm_output(llm_output, [])
+        usage_parser._resolve_usage_from_llm_output(llm_output, [])
     )
     assert (input_tokens, output_tokens, total_tokens) == (6, 1, 7)
     assert normalized == {
@@ -1014,7 +1057,7 @@ def test_resolve_usage_prefers_existing_token_usage() -> None:
     llm_output = {
         "token_usage": {"prompt_tokens": "2", "completion_tokens": 3},
     }
-    values = tracing._resolve_usage_from_llm_output(llm_output, [])
+    values = usage_parser._resolve_usage_from_llm_output(llm_output, [])
     assert values[:3] == (2, 3, 5)
     assert not values[-1]
 
@@ -2953,19 +2996,19 @@ def test_collect_tool_definitions_dedupes_by_identity() -> None:
 
 
 def test_usage_helpers_cover_bedrock_and_token_variants() -> None:
-    assert tracing._coerce_token_value(["1", 2, None]) == 3
-    assert tracing._coerce_token_value({"value": "4"}) == 4
-    assert tracing._coerce_token_value(iter([1, 2])) == 3
-    assert tracing._coerce_token_value({"unknown": 1}) is None
+    assert usage_parser._coerce_token_value(["1", 2, None]) == 3
+    assert usage_parser._coerce_token_value({"value": "4"}) == 4
+    assert usage_parser._coerce_token_value(iter([1, 2])) == 3
+    assert usage_parser._coerce_token_value({"unknown": 1}) is None
 
     usage = {"inputTokenCount": {"value": 2}, "outputTokenCount": 3}
-    assert tracing._normalize_bedrock_usage_dict(usage) == {
+    assert usage_parser._normalize_bedrock_usage_dict(usage) == {
         "prompt_tokens": 2,
         "completion_tokens": 3,
         "total_tokens": 5,
     }
-    assert tracing._normalize_bedrock_usage_dict({"foo": 1}) is None
-    assert tracing._normalize_bedrock_metrics(
+    assert usage_parser._normalize_bedrock_usage_dict({"foo": 1}) is None
+    assert usage_parser._normalize_bedrock_metrics(
         {"inputTokenCount": 1, "outputTokenCount": 2}
     ) == {
         "prompt_tokens": 1,
@@ -2979,14 +3022,14 @@ def test_usage_helpers_cover_bedrock_and_token_variants() -> None:
             "outputTokenCount": 6,
         }
     }
-    assert tracing._extract_bedrock_usage(llm_output_metrics, []) == {
+    assert usage_parser._extract_bedrock_usage(llm_output_metrics, []) == {
         "prompt_tokens": 4,
         "completion_tokens": 6,
         "total_tokens": 10,
     }
 
     llm_output_nested = {"response": {"usage": {"inputTokens": 7, "outputTokens": 11}}}
-    assert tracing._extract_bedrock_usage(llm_output_nested, []) == {
+    assert usage_parser._extract_bedrock_usage(llm_output_nested, []) == {
         "prompt_tokens": 7,
         "completion_tokens": 11,
         "total_tokens": 18,
@@ -2998,14 +3041,14 @@ def test_usage_helpers_cover_bedrock_and_token_variants() -> None:
             generation_info={"usage": {"inputTokens": 2, "outputTokens": 3}},
         )
     ]
-    assert tracing._extract_bedrock_usage({}, generations) == {
+    assert usage_parser._extract_bedrock_usage({}, generations) == {
         "prompt_tokens": 2,
         "completion_tokens": 3,
         "total_tokens": 5,
     }
 
     input_tokens, output_tokens, total_tokens, normalized, should_attach = (
-        tracing._resolve_usage_from_llm_output(
+        usage_parser._resolve_usage_from_llm_output(
             {"token_usage": {"prompt_tokens": 1, "completion_tokens": 2}}, []
         )
     )
@@ -3013,7 +3056,7 @@ def test_usage_helpers_cover_bedrock_and_token_variants() -> None:
     assert normalized == {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
     assert should_attach is False
 
-    resolved = tracing._resolve_usage_from_llm_output(llm_output_metrics, [])
+    resolved = usage_parser._resolve_usage_from_llm_output(llm_output_metrics, [])
     _, _, _, bedrock_normalized, bedrock_attach = resolved
     assert bedrock_normalized == {
         "prompt_tokens": 4,
@@ -3731,24 +3774,26 @@ def test_coerce_content_to_text_handles_various_types() -> None:
 
 def test_usage_metadata_to_mapping_handles_various_inputs() -> None:
     # None
-    assert tracing._usage_metadata_to_mapping(None) is None
+    assert usage_parser._usage_metadata_to_mapping(None) is None
     # Already a mapping
     sample_mapping = {"input_tokens": 5}
-    assert tracing._usage_metadata_to_mapping(sample_mapping) == sample_mapping
+    assert usage_parser._usage_metadata_to_mapping(sample_mapping) == sample_mapping
 
     # Object with dict method
     class FakeMetadata:
         def dict(self, exclude_none: bool = False) -> dict:
             return {"input_tokens": 10}
 
-    assert tracing._usage_metadata_to_mapping(FakeMetadata()) == {"input_tokens": 10}
+    assert usage_parser._usage_metadata_to_mapping(FakeMetadata()) == {
+        "input_tokens": 10
+    }
 
     # Object with attributes
     class AttrMetadata:
         input_tokens = 7
         output_tokens = 3
 
-    result = tracing._usage_metadata_to_mapping(AttrMetadata())
+    result = usage_parser._usage_metadata_to_mapping(AttrMetadata())
     assert result is not None
     assert result.get("input_tokens") == 7
     assert result.get("output_tokens") == 3
@@ -3831,7 +3876,7 @@ def test_collect_usage_from_generations_extracts_from_message() -> None:
             usage_metadata={"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
         ),
     )
-    result = tracing._collect_usage_from_generations([gen])
+    result = usage_parser._collect_usage_from_generations([gen])
     assert result is not None
     assert result.get("prompt_tokens") == 5
     assert result.get("completion_tokens") == 3
@@ -3885,33 +3930,33 @@ def test_tool_type_from_definition() -> None:
 
 
 def test_coerce_int_edge_cases() -> None:
-    assert tracing._coerce_int(None) is None
-    assert tracing._coerce_int("invalid") is None
-    assert tracing._coerce_int("42") == 42
-    assert tracing._coerce_int(3.7) == 3
+    assert usage_parser._coerce_int(None) is None
+    assert usage_parser._coerce_int("invalid") is None
+    assert usage_parser._coerce_int("42") == 42
+    assert usage_parser._coerce_int(3.7) == 3
 
 
 def test_normalize_bedrock_metrics_with_missing_values() -> None:
     # Only input tokens
-    result = tracing._normalize_bedrock_metrics({"inputTokenCount": 5})
+    result = usage_parser._normalize_bedrock_metrics({"inputTokenCount": 5})
     assert result is not None
     assert result["prompt_tokens"] == 5
     assert result["total_tokens"] == 5
     # Only output tokens
-    result = tracing._normalize_bedrock_metrics({"outputTokenCount": 3})
+    result = usage_parser._normalize_bedrock_metrics({"outputTokenCount": 3})
     assert result is not None
     assert result["completion_tokens"] == 3
     assert result["total_tokens"] == 3
     # Empty
-    assert tracing._normalize_bedrock_metrics({}) is None
+    assert usage_parser._normalize_bedrock_metrics({}) is None
     # Non-mapping
-    assert tracing._normalize_bedrock_metrics("not a dict") is None
+    assert usage_parser._normalize_bedrock_metrics("not a dict") is None
 
 
 def test_extract_bedrock_usage_nested_containers() -> None:
     # Nested in response_metadata
     llm_output = {"response_metadata": {"usage": {"inputTokens": 4, "outputTokens": 6}}}
-    result = tracing._extract_bedrock_usage(llm_output, [])
+    result = usage_parser._extract_bedrock_usage(llm_output, [])
     assert result is not None
     assert result["prompt_tokens"] == 4
     assert result["completion_tokens"] == 6
