@@ -114,11 +114,11 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 model_id=self.model_id,
                 body=AnalyzeDocumentRequest(bytes_source=document_bytes),  # type: ignore[call-overload]
             )
-        elif source_type == "local":
+        elif source_type in ("path", "local"):
             with open(source, "rb") as document:
                 poller = self._client.begin_analyze_document(
                     model_id=self.model_id,
-                    body=AnalyzeDocumentRequest(bytes_source=document),  # type: ignore[call-overload]
+                    body=AnalyzeDocumentRequest(bytes_source=document.read()),  # type: ignore[call-overload]
                 )
         elif source_type == "url":
             poller = self._client.begin_analyze_document(
