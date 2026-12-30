@@ -596,6 +596,8 @@ async def test_key_encoding(
     if data_case == "short":
         kwargs["keys"] = ["caller/key"]
         payload *= 2
+        if method != "embeddings":
+            kwargs["ids"] = ["id-1", "id-2"]
     add = getattr(vector_store, f"{'a' if is_async else ''}add_{method}")
 
     async def invoke() -> List[str]:
@@ -647,6 +649,111 @@ async def test_key_encoding(
             encoded = key_encoding == "base64" or should_warn
             expected = base64.urlsafe_b64encode(b"caller/key").decode("ascii")
             assert ids == [expected if encoded else "caller/key"]
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("texts", "ids"),
+    [
+        (["one", "two"], []),
+        (["one", "two"], ["id-1"]),
+        (["one", "two"], ["id-1", "id-2", "id-3"]),
+        ([], ["id-1"]),
+    ],
+)
+@pytest.mark.parametrize("explicit_keys", [False, True])
+async def test_add_texts_rejects_mismatched_ids(
+    use_async: bool, texts: List[str], ids: List[str], explicit_keys: bool
+) -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with patch.object(SearchIndexClient, "get_index", mock_default_index):
+        vector_store = create_vector_store()
+    client = vector_store.async_client if use_async else vector_store.client
+    upload = (
+        AsyncMock(return_value=[Mock(succeeded=True)])
+        if use_async
+        else Mock(return_value=[Mock(succeeded=True)])
+    )
+    kwargs: Dict[str, Any] = {"ids": ids}
+    if explicit_keys:
+        kwargs["keys"] = [f"key-{i}" for i in range(len(texts))]
+
+    with patch.object(client, "upload_documents", upload):
+        with pytest.raises(ValueError, match="IDs.*texts"):
+            if use_async:
+                await vector_store.aadd_texts(iter(texts), **kwargs)
+            else:
+                vector_store.add_texts(iter(texts), **kwargs)
+        upload.assert_not_called()
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("embedding_count", [0, 1])
+async def test_add_texts_rejects_id_embedding_count_mismatch(
+    use_async: bool, embedding_count: int
+) -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with patch.object(SearchIndexClient, "get_index", mock_default_index):
+        vector_store = create_vector_store()
+    client = vector_store.async_client if use_async else vector_store.client
+    upload = (
+        AsyncMock(return_value=[Mock(succeeded=True)])
+        if use_async
+        else Mock(return_value=[Mock(succeeded=True)])
+    )
+    embed_method = "aembed_documents" if use_async else "embed_documents"
+    embeddings = [[1.0] * DEFAULT_VECTOR_DIMENSION] * embedding_count
+    embed = (
+        AsyncMock(return_value=embeddings)
+        if use_async
+        else Mock(return_value=embeddings)
+    )
+
+    with (
+        patch.object(client, "upload_documents", upload),
+        patch.object(vector_store.embedding_function, embed_method, embed),
+    ):
+        with pytest.raises(ValueError, match="IDs.*embeddings"):
+            if use_async:
+                await vector_store.aadd_texts(["one", "two"], ids=["id-1", "id-2"])
+            else:
+                vector_store.add_texts(["one", "two"], ids=["id-1", "id-2"])
+        upload.assert_not_called()
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_add_texts_keys_take_precedence_over_matching_ids(
+    use_async: bool,
+) -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with patch.object(SearchIndexClient, "get_index", mock_default_index):
+        vector_store = create_vector_store()
+    client = vector_store.async_client if use_async else vector_store.client
+    upload = (
+        AsyncMock(return_value=[Mock(succeeded=True)])
+        if use_async
+        else Mock(return_value=[Mock(succeeded=True)])
+    )
+    kwargs: Dict[str, Any] = {
+        "keys": ["key-1"],
+        "ids": ["id-1"],
+        "key_encoding": "preserve",
+    }
+
+    with patch.object(client, "upload_documents", upload):
+        if use_async:
+            result = await vector_store.aadd_texts(["one"], **kwargs)
+        else:
+            result = vector_store.add_texts(["one"], **kwargs)
+
+    assert result == ["key-1"]
+    assert upload.call_args.kwargs["documents"][0]["id"] == "key-1"
 
 
 @pytest.mark.requires("azure.search.documents")
