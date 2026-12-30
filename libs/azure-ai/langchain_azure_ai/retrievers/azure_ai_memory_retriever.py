@@ -15,7 +15,7 @@ from azure.core.credentials import TokenCredential
 from azure.identity import DefaultAzureCredential
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.retrievers import BaseRetriever
 from openai.types.responses import EasyInputMessageParam
 from pydantic import ConfigDict, PrivateAttr, model_validator
@@ -23,57 +23,11 @@ from pydantic import ConfigDict, PrivateAttr, model_validator
 from langchain_azure_ai._api.base import experimental
 from langchain_azure_ai.chat_history.azure_ai_memory import (
     AzureAIMemoryChatMessageHistory,
+    _map_message_to_foundry_item,
 )
 from langchain_azure_ai.utils.env import get_project_endpoint
 
 logger = logging.getLogger(__name__)
-
-
-def _map_message_to_foundry_item(message: BaseMessage) -> EasyInputMessageParam:
-    """Map LangChain message to Azure Foundry response message item.
-
-    Uses substring matching to handle message type variations like
-    AIMessage, AIMessageChunk, HumanMessage, etc.
-
-    Args:
-        message: LangChain BaseMessage instance
-
-    Returns:
-        EasyInputMessageParam with appropriate role
-
-    Note:
-        Mapping:
-        - contains 'human' → user (HumanMessage)
-        - contains 'ai' → assistant (AIMessage, AIMessageChunk)
-        - contains 'tool' → assistant (ToolMessage - treated as assistant output)
-        - contains 'system' → system (SystemMessage)
-        - contains 'developer' → developer
-        - unknown → user (fallback with debug logging)
-    """
-    msg_type = getattr(message, "type", "") or message.__class__.__name__
-    msg_type = msg_type.lower()
-    # ``text`` joins the text blocks of list content (e.g. reasoning + text)
-    # instead of storing the repr of the block list.
-    content = str(message.text)
-
-    if "human" in msg_type:
-        return EasyInputMessageParam(type="message", content=content, role="user")
-    if "ai" in msg_type:
-        return EasyInputMessageParam(type="message", content=content, role="assistant")
-    if "tool" in msg_type:
-        # Tool messages are treated as assistant output
-        return EasyInputMessageParam(type="message", content=content, role="assistant")
-    if "system" in msg_type:
-        return EasyInputMessageParam(type="message", content=content, role="system")
-    if "developer" in msg_type:
-        return EasyInputMessageParam(type="message", content=content, role="developer")
-
-    # Fallback for unknown types
-    logger.debug(
-        f"Unmapped message type '{msg_type}' from "
-        f"{message.__class__.__name__}, defaulting to user role"
-    )
-    return EasyInputMessageParam(type="message", content=content, role="user")
 
 
 @experimental()
