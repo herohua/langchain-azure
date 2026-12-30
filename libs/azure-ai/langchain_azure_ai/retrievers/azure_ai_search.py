@@ -123,7 +123,9 @@ class AzureAISearchRetriever(BaseRetriever):
     content_key: str = "content"
     """Key in a retrieved result to set as the Document page_content."""
     top_k: Optional[int] = None
-    """Number of results to retrieve. Set to None to retrieve all results."""
+    """Number of results to retrieve across pages. Set to None to retrieve all
+    results, following continuations until exhausted. A positive limit stops
+    paging as soon as that many results have been retrieved."""
     filter: Optional[str] = None
     """OData $filter expression to apply to the search query."""
 
@@ -191,29 +193,41 @@ class AzureAISearchRetriever(BaseRetriever):
 
     def _search(self, query: str) -> List[dict]:
         search_url = self._build_search_url(query)
-        response = requests.get(search_url, headers=self._headers)
-        if response.status_code != 200:
-            raise Exception(f"Error in search request: {response}")
+        results: List[dict] = []
+        while search_url:
+            response = requests.get(search_url, headers=self._headers)
+            if response.status_code != 200:
+                raise Exception(f"Error in search request: {response}")
+            response_json = json.loads(response.text)
+            results.extend(response_json["value"])
+            if self.top_k is not None and self.top_k > 0 and len(results) >= self.top_k:
+                return results[: self.top_k]
+            search_url = response_json.get("@odata.nextLink")
 
-        return json.loads(response.text)["value"]
+        return results
 
     async def _asearch(self, query: str) -> List[dict]:
-        search_url = self._build_search_url(query)
         if not self.aiosession:
             async with aiohttp.ClientSession() as session:
-                async with session.get(search_url, headers=self._headers) as response:
-                    if response.status != 200:
-                        raise Exception(f"Error in search request: {response}")
-                    response_json = await response.json()
-        else:
-            async with self.aiosession.get(
-                search_url, headers=self._headers
-            ) as response:
+                return await self._asearch_with_session(query, session)
+        return await self._asearch_with_session(query, self.aiosession)
+
+    async def _asearch_with_session(
+        self, query: str, session: aiohttp.ClientSession
+    ) -> List[dict]:
+        search_url = self._build_search_url(query)
+        results: List[dict] = []
+        while search_url:
+            async with session.get(search_url, headers=self._headers) as response:
                 if response.status != 200:
                     raise Exception(f"Error in search request: {response}")
                 response_json = await response.json()
+            results.extend(response_json["value"])
+            if self.top_k is not None and self.top_k > 0 and len(results) >= self.top_k:
+                return results[: self.top_k]
+            search_url = response_json.get("@odata.nextLink")
 
-        return response_json["value"]
+        return results
 
     def _get_relevant_documents(
         self, query: str, *, run_manager: CallbackManagerForRetrieverRun

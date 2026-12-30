@@ -124,3 +124,126 @@ async def test_aget_relevant_documents_raises_on_error_status() -> None:
             await make_retriever()._aget_relevant_documents(
                 "cats", run_manager=MagicMock()
             )
+
+
+NEXT_PAGE_URL = (
+    "https://my-svc.search.windows.net/indexes/my-index/docs"
+    "?api-version=2023-11-01&search=cats&$skip=1"
+)
+
+
+def search_pages() -> list[dict]:
+    return [
+        {
+            "value": [{"id": "1", "content": "first", "score": 0.9}],
+            "@odata.nextLink": NEXT_PAGE_URL,
+        },
+        {
+            "value": [
+                {"id": "2", "content": "second", "score": 0.8},
+                {"id": "3", "content": "third", "score": 0.7},
+            ],
+            "@odata.nextLink": NEXT_PAGE_URL + "&page=3",
+        },
+        {"value": [{"id": "4", "content": "fourth", "score": 0.6}]},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("top_k", "contents", "request_count"),
+    [
+        (None, ["first", "second", "third", "fourth"], 3),
+        (1, ["first"], 1),
+        (2, ["first", "second"], 2),
+        (3, ["first", "second", "third"], 2),
+        (5, ["first", "second", "third", "fourth"], 3),
+    ],
+)
+def test_invoke_follows_continuation_until_limit(
+    top_k: int | None, contents: list[str], request_count: int
+) -> None:
+    responses = [
+        MagicMock(status_code=200, text=json.dumps(page)) for page in search_pages()
+    ]
+    retriever = make_retriever()
+    retriever.top_k = top_k
+
+    with patch("requests.get", side_effect=responses) as mock_get:
+        docs = retriever.invoke("cats")
+
+    assert [doc.page_content for doc in docs] == contents
+    assert [doc.metadata["id"] for doc in docs] == [
+        str(i + 1) for i in range(len(contents))
+    ]
+    assert mock_get.call_count == request_count
+    for request, page in zip(mock_get.call_args_list[1:], search_pages()):
+        assert request.args[0] == page["@odata.nextLink"]
+        assert request.kwargs["headers"] == retriever._headers
+
+
+@pytest.mark.parametrize("reuse_session", [False, True])
+@pytest.mark.parametrize(
+    ("top_k", "contents", "request_count"),
+    [
+        (None, ["first", "second", "third", "fourth"], 3),
+        (1, ["first"], 1),
+        (2, ["first", "second"], 2),
+        (3, ["first", "second", "third"], 2),
+        (5, ["first", "second", "third", "fourth"], 3),
+    ],
+)
+async def test_ainvoke_follows_continuation_until_limit(
+    reuse_session: bool,
+    top_k: int | None,
+    contents: list[str],
+    request_count: int,
+) -> None:
+    session_cm, session = make_async_session(200, search_pages()[0])
+    session.get.side_effect = [
+        make_async_session(200, page)[1].get.return_value for page in search_pages()
+    ]
+    retriever = make_retriever()
+    retriever.top_k = top_k
+    if reuse_session:
+        retriever.aiosession = session
+
+    with patch("aiohttp.ClientSession", return_value=session_cm) as mock_session:
+        docs = await retriever.ainvoke("cats")
+
+    assert [doc.page_content for doc in docs] == contents
+    assert [doc.metadata["id"] for doc in docs] == [
+        str(i + 1) for i in range(len(contents))
+    ]
+    assert session.get.call_count == request_count
+    assert mock_session.call_count == (0 if reuse_session else 1)
+    for request, page in zip(session.get.call_args_list[1:], search_pages()):
+        assert request.args[0] == page["@odata.nextLink"]
+        assert request.kwargs["headers"] == retriever._headers
+
+
+def test_invoke_raises_on_continuation_error() -> None:
+    responses = [
+        MagicMock(status_code=200, text=json.dumps(search_pages()[0])),
+        MagicMock(status_code=403),
+    ]
+    with patch("requests.get", side_effect=responses):
+        with pytest.raises(Exception, match="Error in search request"):
+            make_retriever().invoke("cats")
+
+
+@pytest.mark.parametrize("reuse_session", [False, True])
+async def test_ainvoke_raises_on_continuation_error(reuse_session: bool) -> None:
+    session_cm, session = make_async_session(200, search_pages()[0])
+    session.get.side_effect = [
+        make_async_session(200, search_pages()[0])[1].get.return_value,
+        make_async_session(403, {"error": {"message": "Access denied"}})[
+            1
+        ].get.return_value,
+    ]
+    retriever = make_retriever()
+    if reuse_session:
+        retriever.aiosession = session
+
+    with patch("aiohttp.ClientSession", return_value=session_cm):
+        with pytest.raises(Exception, match="Error in search request"):
+            await retriever.ainvoke("cats")
