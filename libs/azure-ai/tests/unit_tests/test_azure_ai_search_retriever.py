@@ -247,3 +247,185 @@ async def test_ainvoke_raises_on_continuation_error(reuse_session: bool) -> None
     with patch("aiohttp.ClientSession", return_value=session_cm):
         with pytest.raises(Exception, match="Error in search request"):
             await retriever.ainvoke("cats")
+
+
+UNSAFE_NEXT_PAGE_URLS = [
+    "https://other.example/docs",
+    "http://my-svc.search.windows.net/docs",
+    "//other.example/docs",
+    "/indexes/my-index/docs",
+    "https://my-svc.search.windows.net:8443/docs",
+    "https://my-svc.search.windows.net.other.example/docs",
+    "https://user@my-svc.search.windows.net/docs",
+    "https://my-svc.search.windows.net\\@other.example/docs",
+    "https://my-svc.search.windows.net/docs\\page",
+    "https://my-svc.search.windows.net:invalid/docs",
+    "https://[invalid/docs",
+    "https://my-svc.search.windows.net/\n/docs",
+]
+
+
+@pytest.mark.parametrize("next_url", UNSAFE_NEXT_PAGE_URLS)
+@pytest.mark.parametrize("use_token", [False, True])
+def test_invoke_rejects_unsafe_continuation(next_url: str, use_token: bool) -> None:
+    page = {"value": [], "@odata.nextLink": next_url}
+    response = MagicMock(status_code=200, text=json.dumps(page))
+    retriever = make_retriever()
+    if use_token:
+        retriever.azure_ad_token = str(123)
+
+    with patch(
+        "requests.get",
+        side_effect=[response, MagicMock(status_code=200, text='{"value": []}')],
+    ) as mock_get:
+        with pytest.raises(ValueError, match="configured HTTPS origin"):
+            retriever.invoke("cats")
+
+    assert mock_get.call_count == 1
+
+
+@pytest.mark.parametrize("next_url", UNSAFE_NEXT_PAGE_URLS)
+@pytest.mark.parametrize("use_token", [False, True])
+@pytest.mark.parametrize("reuse_session", [False, True])
+async def test_ainvoke_rejects_unsafe_continuation(
+    next_url: str, use_token: bool, reuse_session: bool
+) -> None:
+    session_cm, session = make_async_session(
+        200, {"value": [], "@odata.nextLink": next_url}
+    )
+    session.get.side_effect = [
+        session.get.return_value,
+        make_async_session(200, {"value": []})[1].get.return_value,
+    ]
+    retriever = make_retriever()
+    if use_token:
+        retriever.azure_ad_token = str(123)
+    if reuse_session:
+        retriever.aiosession = session
+
+    with patch("aiohttp.ClientSession", return_value=session_cm):
+        with pytest.raises(ValueError, match="configured HTTPS origin"):
+            await retriever.ainvoke("cats")
+
+    assert session.get.call_count == 1
+
+
+@pytest.mark.parametrize("on_continuation", [False, True])
+def test_invoke_rejects_redirect_without_following(on_continuation: bool) -> None:
+    responses = [
+        MagicMock(status_code=302, headers={"Location": "https://other.example"})
+    ]
+    if on_continuation:
+        responses.insert(
+            0, MagicMock(status_code=200, text=json.dumps(search_pages()[0]))
+        )
+
+    with patch("requests.get", side_effect=responses) as mock_get:
+        with pytest.raises(Exception, match="Error in search request"):
+            make_retriever().invoke("cats")
+
+    assert mock_get.call_count == len(responses)
+    for request in mock_get.call_args_list:
+        assert request.kwargs.get("allow_redirects") is False
+
+
+@pytest.mark.parametrize("on_continuation", [False, True])
+@pytest.mark.parametrize("reuse_session", [False, True])
+async def test_ainvoke_rejects_redirect_without_following(
+    on_continuation: bool, reuse_session: bool
+) -> None:
+    session_cm, session = make_async_session(302, {})
+    responses = [session.get.return_value]
+    if on_continuation:
+        responses.insert(
+            0, make_async_session(200, search_pages()[0])[1].get.return_value
+        )
+    session.get.side_effect = responses
+    retriever = make_retriever()
+    if reuse_session:
+        retriever.aiosession = session
+
+    with patch("aiohttp.ClientSession", return_value=session_cm):
+        with pytest.raises(Exception, match="Error in search request"):
+            await retriever.ainvoke("cats")
+
+    assert session.get.call_count == len(responses)
+    for request in session.get.call_args_list:
+        assert request.kwargs.get("allow_redirects") is False
+
+
+@pytest.mark.parametrize(
+    ("service_name", "next_url"),
+    [
+        (
+            "my-svc",
+            NEXT_PAGE_URL.replace("my-svc", "MY-SVC").replace(
+                "/indexes", ":443/indexes"
+            ),
+        ),
+        (
+            "https://my-svc.search.windows.net:8443",
+            NEXT_PAGE_URL.replace("/indexes", ":8443/indexes"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_invoke_accepts_same_https_origin(
+    service_name: str, next_url: str, asynchronous: bool
+) -> None:
+    pages: list[dict] = [
+        {"value": [], "@odata.nextLink": next_url},
+        {"value": [{"content": "second"}]},
+    ]
+    retriever = make_retriever()
+    retriever.service_name = service_name
+    if asynchronous:
+        session_cm, session = make_async_session(200, pages[0])
+        session.get.side_effect = [
+            make_async_session(200, page)[1].get.return_value for page in pages
+        ]
+        with patch("aiohttp.ClientSession", return_value=session_cm):
+            docs = await retriever.ainvoke("cats")
+        assert session.get.call_args_list[1].args[0] == next_url
+    else:
+        responses = [
+            MagicMock(status_code=200, text=json.dumps(page)) for page in pages
+        ]
+        with patch("requests.get", side_effect=responses) as mock_get:
+            docs = retriever.invoke("cats")
+        assert mock_get.call_args_list[1].args[0] == next_url
+
+    assert [doc.page_content for doc in docs] == ["second"]
+
+
+@pytest.mark.parametrize(
+    "initial_url",
+    [
+        "http://my-svc.search.windows.net/docs",
+        "https://user@my-svc.search.windows.net/docs",
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_invoke_rejects_unsafe_initial_url(
+    initial_url: str, asynchronous: bool
+) -> None:
+    retriever = make_retriever()
+    session_cm, session = make_async_session(200, {"value": []})
+    with (
+        patch.object(
+            AzureAISearchRetriever, "_build_search_url", return_value=initial_url
+        ),
+        patch(
+            "requests.get",
+            return_value=MagicMock(status_code=200, text='{"value": []}'),
+        ) as mock_get,
+        patch("aiohttp.ClientSession", return_value=session_cm),
+    ):
+        with pytest.raises(ValueError, match="configured HTTPS origin"):
+            if asynchronous:
+                await retriever.ainvoke("cats")
+            else:
+                retriever.invoke("cats")
+
+    mock_get.assert_not_called()
+    session.get.assert_not_called()

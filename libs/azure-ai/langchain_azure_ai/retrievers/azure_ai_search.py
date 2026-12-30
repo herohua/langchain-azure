@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 import requests
@@ -125,7 +125,9 @@ class AzureAISearchRetriever(BaseRetriever):
     top_k: Optional[int] = None
     """Number of results to retrieve across pages. Set to None to retrieve all
     results, following continuations until exhausted. A positive limit stops
-    paging as soon as that many results have been retrieved."""
+    paging as soon as that many results have been retrieved. Continuations must
+    use absolute URLs on the configured HTTPS origin; invalid destinations raise
+    ValueError. HTTP redirects are not followed and raise a search-request error."""
     filter: Optional[str] = None
     """OData $filter expression to apply to the search query."""
 
@@ -191,11 +193,43 @@ class AzureAISearchRetriever(BaseRetriever):
             headers["api-key"] = f"{self.api_key}"
         return headers
 
+    @staticmethod
+    def _validate_search_url(search_url: str, initial_url: str) -> None:
+        """Reject destinations outside the configured HTTPS origin."""
+        error = "Search URL must use the configured HTTPS origin without userinfo."
+        if (
+            not isinstance(search_url, str)
+            or "\\" in search_url
+            or any(ord(char) <= 32 or ord(char) == 127 for char in search_url)
+        ):
+            raise ValueError(error)
+        try:
+            initial = urlsplit(initial_url)
+            destination = urlsplit(search_url)
+            initial_port = initial.port if initial.port is not None else 443
+            destination_port = destination.port if destination.port is not None else 443
+        except ValueError:
+            raise ValueError(error) from None
+        if (
+            initial.scheme != "https"
+            or destination.scheme != "https"
+            or not destination.hostname
+            or destination.hostname != initial.hostname
+            or destination_port != initial_port
+            or destination.username is not None
+            or destination.password is not None
+        ):
+            raise ValueError(error)
+
     def _search(self, query: str) -> List[dict]:
-        search_url = self._build_search_url(query)
+        initial_url = self._build_search_url(query)
+        search_url = initial_url
         results: List[dict] = []
         while search_url:
-            response = requests.get(search_url, headers=self._headers)
+            self._validate_search_url(search_url, initial_url)
+            response = requests.get(
+                search_url, headers=self._headers, allow_redirects=False
+            )
             if response.status_code != 200:
                 raise Exception(f"Error in search request: {response}")
             response_json = json.loads(response.text)
@@ -215,10 +249,14 @@ class AzureAISearchRetriever(BaseRetriever):
     async def _asearch_with_session(
         self, query: str, session: aiohttp.ClientSession
     ) -> List[dict]:
-        search_url = self._build_search_url(query)
+        initial_url = self._build_search_url(query)
+        search_url = initial_url
         results: List[dict] = []
         while search_url:
-            async with session.get(search_url, headers=self._headers) as response:
+            self._validate_search_url(search_url, initial_url)
+            async with session.get(
+                search_url, headers=self._headers, allow_redirects=False
+            ) as response:
                 if response.status != 200:
                     raise Exception(f"Error in search request: {response}")
                 response_json = await response.json()
