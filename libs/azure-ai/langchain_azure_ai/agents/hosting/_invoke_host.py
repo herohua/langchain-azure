@@ -384,9 +384,10 @@ def _record_invocation_failure(
         logger.debug("Could not record invocation failure telemetry", exc_info=True)
 
 
-def _encode_sse_event(event_name: str, payload: Any) -> bytes:
+def _encode_sse_event(event_name: str | None, payload: Any) -> bytes:
     encoded = json.dumps(payload, ensure_ascii=False)
-    return f"event: {event_name}\ndata: {encoded}\n\n".encode("utf-8")
+    prefix = f"event: {event_name}\n" if event_name is not None else ""
+    return f"{prefix}data: {encoded}\n\n".encode("utf-8")
 
 
 _SSE_INTERNAL_ERROR_FRAME = _encode_sse_event(
@@ -2182,13 +2183,12 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     continue
                 token = event.get("token")
                 if isinstance(token, str) and token:
-                    payload = json.dumps({"token": token}, ensure_ascii=False)
-                    yield f"data: {payload}\n\n".encode("utf-8")
+                    yield _encode_sse_event(None, {"token": token})
                 status = event.get("status")
                 if status == "completed":
                     for item in event.get("output") or []:
                         yield _encode_sse_event("output_item", item)
-                    yield b"event: done\ndata: {}\n\n"
+                    yield _encode_sse_event("done", {})
                     return
                 if status in {"failed", "cancelled"}:
                     yield _encode_sse_event("error", event.get("error") or {})
@@ -2275,8 +2275,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     text = extract_text(ai_message.content)
                     if not text:
                         continue
-                    payload = json.dumps({"token": text}, ensure_ascii=False)
-                    yield f"data: {payload}\n\n".encode("utf-8")
+                    yield _encode_sse_event(None, {"token": text})
 
                 if not (
                     self._supports_langgraph_stream_modes
@@ -2303,16 +2302,15 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 yield _DIRECT_SSE_INTERNAL_ERROR_FRAME
                 return
 
-            yield b"event: done\ndata: {}\n\n"
+            yield _encode_sse_event("done", {})
 
     @staticmethod
     async def _stream_pending_items(
         pending_items: list[dict[str, Any]],
     ) -> AsyncIterator[bytes]:
         for item in pending_items:
-            payload = json.dumps(item, ensure_ascii=False)
-            yield f"event: output_item\ndata: {payload}\n\n".encode("utf-8")
-        yield b"event: done\ndata: {}\n\n"
+            yield _encode_sse_event("output_item", item)
+        yield _encode_sse_event("done", {})
 
     # ------------------------------------------------------------------
     # Validation

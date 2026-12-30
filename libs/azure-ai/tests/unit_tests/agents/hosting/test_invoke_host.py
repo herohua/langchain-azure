@@ -1977,6 +1977,60 @@ _CANCELLED_ERROR_FRAME = (
 )
 
 
+@pytest.mark.parametrize("stream_path", ["direct", "task", "pending"])
+@pytest.mark.parametrize("with_output", [False, True])
+async def test_success_stream_frames_preserve_wire_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    stream_path: str,
+    with_output: bool,
+) -> None:
+    token = "caf\u00e9\n"
+    output = (
+        [
+            {"type": "message", "text": "caf\u00e9\n"},
+            {"type": "message", "text": "second"},
+        ]
+        if with_output
+        else []
+    )
+
+    async def stream(payload: dict[str, object]) -> AsyncIterator[AIMessageChunk]:
+        del payload
+        yield AIMessageChunk(content=token)
+
+    async def subscribe() -> AsyncIterator[dict[str, Any]]:
+        yield {"status": "in_progress", "token": ""}
+        yield {"status": "in_progress", "token": token}
+        yield {"status": "completed", "output": output}
+
+    server = InvocationsHostServer(RunnableLambda(stream))
+    if stream_path == "direct":
+        monkeypatch.setattr(
+            "langchain_azure_ai.agents.hosting._invoke_host.interrupt_output_items",
+            lambda interrupts: output,
+        )
+        frames = server._stream_tokens({"messages": []}, {})
+    elif stream_path == "task":
+        fake_stream = SimpleNamespace(subscribe=subscribe)
+        frames = server._stream_task_events(fake_stream)  # type: ignore[arg-type]
+    else:
+        frames = server._stream_pending_items(output)
+
+    expected = (
+        [b'data: {"token": "caf\xc3\xa9\\n"}\n\n'] if stream_path != "pending" else []
+    )
+    if with_output:
+        expected.extend(
+            [
+                b'event: output_item\ndata: {"type": "message", '
+                b'"text": "caf\xc3\xa9\\n"}\n\n',
+                b'event: output_item\ndata: {"type": "message", "text": "second"}\n\n',
+            ]
+        )
+    expected.append(b"event: done\ndata: {}\n\n")
+    assert [frame async for frame in frames] == expected
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_frames"),
     [
