@@ -448,6 +448,7 @@ class TestFoundryEvaluator:
                 response="Answer",
                 tool_definitions=[{"name": "lookup"}],
             )
+            evaluator.evaluate(query="Question", response="Answer", tool_definitions={})
 
         calls = client.evals.runs.create.call_args_list
         item = calls[0].kwargs["data_source"]["source"]["content"][0]["item"]
@@ -457,6 +458,12 @@ class TestFoundryEvaluator:
         assert calls[1].kwargs["data_source"]["source"]["content"][0]["item"][
             "tool_definitions"
         ] == [{"name": "lookup"}]
+        assert (
+            calls[2].kwargs["data_source"]["source"]["content"][0]["item"][
+                "tool_definitions"
+            ]
+            == {}
+        )
         client.evals.create.assert_called_once()
         assert result.passed is True
 
