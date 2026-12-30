@@ -13,6 +13,7 @@ from azure.ai.inference.models import (  # type: ignore[import-untyped]  # noqa:
 )
 from langchain_core.documents import Document  # noqa: E402
 from langchain_core.vectorstores import InMemoryVectorStore  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
 
 from langchain_azure_ai.embeddings.inference import AzureAIEmbeddingsModel  # noqa: E402
 
@@ -61,3 +62,79 @@ def test_get_metadata(test_embed_model: AzureAIEmbeddingsModel, caplog: Any) -> 
         test_embed_model.model_name != "unknown"
         or "does not support model metadata retrieval" in caplog.text
     )
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_embed_batch_size_must_be_positive(batch_size: int) -> None:
+    with (
+        mock.patch("langchain_azure_ai.embeddings.inference.EmbeddingsClient"),
+        mock.patch("langchain_azure_ai.embeddings.inference.EmbeddingsClientAsync"),
+        pytest.raises(ValidationError, match="embed_batch_size"),
+    ):
+        AzureAIEmbeddingsModel(
+            endpoint="https://my-endpoint.inference.ai.azure.com",
+            credential="my-api-key",
+            model="my_model_name",
+            embed_batch_size=batch_size,
+        )
+
+
+def test_default_embed_batch_size(test_embed_model: AzureAIEmbeddingsModel) -> None:
+    assert test_embed_model.embed_batch_size == 1024
+
+
+@pytest.fixture()
+def single_item_batch_model() -> AzureAIEmbeddingsModel:
+    with (
+        mock.patch(
+            "langchain_azure_ai.embeddings.inference.EmbeddingsClient", autospec=True
+        ),
+        mock.patch(
+            "langchain_azure_ai.embeddings.inference.EmbeddingsClientAsync",
+            autospec=True,
+        ),
+    ):
+        return AzureAIEmbeddingsModel(
+            endpoint="https://my-endpoint.inference.ai.azure.com",
+            credential="my-api-key",
+            model="my_model_name",
+            embed_batch_size=1,
+        )
+
+
+def test_embed_documents_single_item_batches(
+    single_item_batch_model: AzureAIEmbeddingsModel,
+) -> None:
+    client = single_item_batch_model._client
+    client.embed.side_effect = [  # type: ignore[attr-defined]
+        EmbeddingsResult(data=[EmbeddingItem(embedding=[1.0], index=0)]),
+        EmbeddingsResult(data=[EmbeddingItem(embedding=[2.0], index=0)]),
+    ]
+
+    assert single_item_batch_model.embed_documents(["first", "second"]) == [
+        [1.0],
+        [2.0],
+    ]
+    assert [call.kwargs["input"] for call in client.embed.call_args_list] == [  # type: ignore[attr-defined]
+        ["first"],
+        ["second"],
+    ]
+
+
+async def test_aembed_documents_single_item_batches(
+    single_item_batch_model: AzureAIEmbeddingsModel,
+) -> None:
+    client = single_item_batch_model._async_client
+    client.embed.side_effect = [  # type: ignore[attr-defined]
+        EmbeddingsResult(data=[EmbeddingItem(embedding=[1.0], index=0)]),
+        EmbeddingsResult(data=[EmbeddingItem(embedding=[2.0], index=0)]),
+    ]
+
+    assert await single_item_batch_model.aembed_documents(["first", "second"]) == [
+        [1.0],
+        [2.0],
+    ]
+    assert [call.kwargs["input"] for call in client.embed.await_args_list] == [  # type: ignore[attr-defined]
+        ["first"],
+        ["second"],
+    ]

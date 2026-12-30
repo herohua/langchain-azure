@@ -94,8 +94,8 @@ class AzureAIEmbeddingsModel(ModelInferenceService, Embeddings):
     """The name of the model to use for inference, if the endpoint is running more 
     than one model. If not, this parameter is ignored."""
 
-    embed_batch_size: int = 1024
-    """The batch size for embedding requests. The default is 1024."""
+    embed_batch_size: int = Field(default=1024, gt=0)
+    """The positive batch size for embedding requests. The default is 1024."""
 
     dimensions: Optional[int] = None
     """The number of dimensions in the embeddings to generate. If None, the model's 
