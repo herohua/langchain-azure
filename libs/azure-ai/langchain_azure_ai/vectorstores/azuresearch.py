@@ -43,6 +43,7 @@ from azure.search.documents.indexes.models import (
     SemanticConfiguration,
     VectorSearch,
 )
+from azure.search.documents.models import QueryAnswerResult
 from langchain_core.callbacks import (
     AsyncCallbackManagerForRetrieverRun,
     CallbackManagerForRetrieverRun,
@@ -1643,58 +1644,11 @@ class AzureSearch(VectorStore):
             top=k,
             **kwargs,
         )
-        # Get Semantic Answers
-        semantic_answers = results.get_answers() or []
-        semantic_answers_dict: Dict = {}
-        for semantic_answer in semantic_answers:
-            semantic_answers_dict[semantic_answer.key] = {
-                "text": semantic_answer.text,
-                "highlights": semantic_answer.highlights,
-            }
-        # Convert results to Document objects
-        docs = [
-            (
-                Document(
-                    page_content=result.pop(self._field_names.content),
-                    metadata={
-                        **(
-                            {self._field_names.id: result.pop(self._field_names.id)}
-                            if (result_id := result.get(self._field_names.id))
-                            is not None
-                            else {}
-                        ),
-                        **(
-                            json.loads(result[self._field_names.metadata])
-                            if self._field_names.metadata in result
-                            else {
-                                k: v
-                                for k, v in result.items()
-                                if k != self._field_names.content_vector
-                            }
-                        ),
-                        **{
-                            "captions": (
-                                {
-                                    "text": result.get("@search.captions", [{}])[
-                                        0
-                                    ].text,
-                                    "highlights": result.get("@search.captions", [{}])[
-                                        0
-                                    ].highlights,
-                                }
-                                if result.get("@search.captions")
-                                else {}
-                            ),
-                            "answers": semantic_answers_dict.get(result_id or "", ""),
-                        },
-                    },
-                ),
-                float(result["@search.score"]),
-                float(result["@search.reranker_score"]),
-            )
+        semantic_answers = _semantic_answers_to_dict(results.get_answers() or [])
+        return [
+            _semantic_result_to_document(result, self._field_names, semantic_answers)
             for result in results
         ]
-        return docs
 
     async def asemantic_hybrid_search_with_score_and_rerank(
         self, query: str, k: int = 4, *, filters: Optional[str] = None, **kwargs: Any
@@ -1730,58 +1684,13 @@ class AzureSearch(VectorStore):
             top=k,
             **kwargs,
         )
-        # Get Semantic Answers
-        semantic_answers = (await results.get_answers()) or []
-        semantic_answers_dict: Dict = {}
-        for semantic_answer in semantic_answers:
-            semantic_answers_dict[semantic_answer.key] = {
-                "text": semantic_answer.text,
-                "highlights": semantic_answer.highlights,
-            }
-        # Convert results to Document objects
-        docs = [
-            (
-                Document(
-                    page_content=result.pop(self._field_names.content),
-                    metadata={
-                        **(
-                            {self._field_names.id: result.pop(self._field_names.id)}
-                            if (result_id := result.get(self._field_names.id))
-                            is not None
-                            else {}
-                        ),
-                        **(
-                            json.loads(result[self._field_names.metadata])
-                            if self._field_names.metadata in result
-                            else {
-                                k: v
-                                for k, v in result.items()
-                                if k != self._field_names.content_vector
-                            }
-                        ),
-                        **{
-                            "captions": (
-                                {
-                                    "text": result.get("@search.captions", [{}])[
-                                        0
-                                    ].text,
-                                    "highlights": result.get("@search.captions", [{}])[
-                                        0
-                                    ].highlights,
-                                }
-                                if result.get("@search.captions")
-                                else {}
-                            ),
-                            "answers": semantic_answers_dict.get(result_id or "", ""),
-                        },
-                    },
-                ),
-                float(result["@search.score"]),
-                float(result["@search.reranker_score"]),
-            )
+        semantic_answers = _semantic_answers_to_dict(
+            (await results.get_answers()) or []
+        )
+        return [
+            _semantic_result_to_document(result, self._field_names, semantic_answers)
             async for result in results
         ]
-        return docs
 
     @classmethod
     def from_texts(
@@ -2174,33 +2083,12 @@ async def _areorder_results_with_maximal_marginal_relevance(
     lambda_mult: float = 0.5,
     k: int = 4,
 ) -> List[Tuple[Document, float]]:
-    # Convert results to Document objects
-    docs = [
-        (
-            _result_to_document(result, field_names),
-            float(result["@search.score"]),
-            result[field_names.content_vector],
-        )
-        async for result in results
-    ]
-    if not docs:
-        return []
-    documents, scores, vectors = map(list, zip(*docs))
-
-    # Get the new order of results.
-    new_ordering = maximal_marginal_relevance(
-        query_embedding, vectors, k=k, lambda_mult=lambda_mult
+    return _rank_mmr_candidates(
+        [_result_to_mmr_candidate(result, field_names) async for result in results],
+        query_embedding,
+        lambda_mult=lambda_mult,
+        k=k,
     )
-
-    # Reorder the values and return.
-    ret: List[Tuple[Document, float]] = []
-    for x in new_ordering:
-        # Function can return -1 index
-        if x == -1:
-            break
-        ret.append((documents[x], scores[x]))  # type: ignore
-
-    return ret
 
 
 def _reorder_results_with_maximal_marginal_relevance(
@@ -2210,18 +2098,34 @@ def _reorder_results_with_maximal_marginal_relevance(
     lambda_mult: float = 0.5,
     k: int = 4,
 ) -> List[Tuple[Document, float]]:
-    # Convert results to Document objects
-    docs = [
-        (
-            _result_to_document(result, field_names),
-            float(result["@search.score"]),
-            result[field_names.content_vector],
-        )
-        for result in results
-    ]
-    if not docs:
+    return _rank_mmr_candidates(
+        [_result_to_mmr_candidate(result, field_names) for result in results],
+        query_embedding,
+        lambda_mult=lambda_mult,
+        k=k,
+    )
+
+
+def _result_to_mmr_candidate(
+    result: Dict[Any, Any],
+    field_names: _FieldNames,
+) -> Tuple[Document, float, List[float]]:
+    return (
+        _result_to_document(result, field_names),
+        float(result["@search.score"]),
+        result[field_names.content_vector],
+    )
+
+
+def _rank_mmr_candidates(
+    candidates: List[Tuple[Document, float, List[float]]],
+    query_embedding: np.ndarray,
+    lambda_mult: float,
+    k: int,
+) -> List[Tuple[Document, float]]:
+    if not candidates:
         return []
-    documents, scores, vectors = map(list, zip(*docs))
+    vectors = [vector for _, _, vector in candidates]
 
     # Get the new order of results.
     new_ordering = maximal_marginal_relevance(
@@ -2234,9 +2138,58 @@ def _reorder_results_with_maximal_marginal_relevance(
         # Function can return -1 index
         if x == -1:
             break
-        ret.append((documents[x], scores[x]))  # type: ignore
+        document, score, _ = candidates[x]
+        ret.append((document, score))
 
     return ret
+
+
+def _semantic_answers_to_dict(
+    semantic_answers: Iterable[QueryAnswerResult],
+) -> Dict[Optional[str], Dict[str, Any]]:
+    return {
+        answer.key: {"text": answer.text, "highlights": answer.highlights}
+        for answer in semantic_answers
+    }
+
+
+def _semantic_result_to_document(
+    result: Dict[Any, Any],
+    field_names: _FieldNames,
+    semantic_answers: Dict[Optional[str], Dict[str, Any]],
+) -> Tuple[Document, float, float]:
+    page_content = result.pop(field_names.content)
+    result_id = result.get(field_names.id)
+    fields_id = (
+        {field_names.id: result.pop(field_names.id)} if result_id is not None else {}
+    )
+    fields_metadata = (
+        json.loads(result[field_names.metadata])
+        if field_names.metadata in result
+        else {
+            key: value
+            for key, value in result.items()
+            if key != field_names.content_vector
+        }
+    )
+    captions = result.get("@search.captions")
+    return (
+        Document(
+            page_content=page_content,
+            metadata={
+                **fields_id,
+                **fields_metadata,
+                "captions": (
+                    {"text": captions[0].text, "highlights": captions[0].highlights}
+                    if captions
+                    else {}
+                ),
+                "answers": semantic_answers.get(result_id or "", ""),
+            },
+        ),
+        float(result["@search.score"]),
+        float(result["@search.reranker_score"]),
+    )
 
 
 def _result_to_document(result: Dict, field_names: _FieldNames) -> Document:
