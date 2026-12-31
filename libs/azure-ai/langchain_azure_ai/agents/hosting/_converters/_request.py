@@ -132,8 +132,6 @@ def items_to_messages(
 
 
 def _item_call_id(item: Any) -> str | None:
-    if _is_function_call(item):
-        return item["call_id"]
     if _is_function_call_output(item):
         return item["call_id"]
     return None
@@ -148,12 +146,6 @@ def _item_to_message(item: Any) -> AnyMessage | None:
         if cls is None:
             return None
         return cls(content=content)
-
-    if _is_function_call(item):
-        return AIMessage(
-            content="",
-            tool_calls=[_function_call_to_tool_call(item)],
-        )
 
     if _is_function_call_output(item):
         output = _content_to_message_content(item["output"])
