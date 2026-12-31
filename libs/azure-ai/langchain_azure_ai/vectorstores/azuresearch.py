@@ -579,7 +579,8 @@ class AzureSearch(VectorStore):
 
         Args:
             texts: Iterable of text strings to add.
-            metadatas: Optional list of metadata dicts.
+            metadatas: Optional list of metadata dicts. A value named after the
+                index key is serialized with the metadata but does not replace the key.
             keys: Optional list of keys; otherwise uses IDs from kwargs or UUIDs.
             key_encoding: Caller-key handling: "preserve" stores keys as given;
                 "base64" URL-safe-base64-encodes them. The deprecated default,
@@ -633,7 +634,8 @@ class AzureSearch(VectorStore):
 
         Args:
             texts: Iterable of text strings to add.
-            metadatas: Optional list of metadata dicts.
+            metadatas: Optional list of metadata dicts. A value named after the
+                index key is serialized with the metadata but does not replace the key.
             keys: Optional list of keys; otherwise uses IDs from kwargs or UUIDs.
             key_encoding: Caller-key handling: "preserve" stores keys as given;
                 "base64" URL-safe-base64-encodes them. The deprecated default,
@@ -694,7 +696,8 @@ class AzureSearch(VectorStore):
 
         Args:
             text_embeddings: Iterable of text and embedding pairs.
-            metadatas: Optional list of metadata dicts.
+            metadatas: Optional list of metadata dicts. A value named after the
+                index key is serialized with the metadata but does not replace the key.
             keys: Optional list of caller-supplied keys; otherwise generates UUIDs.
             key_encoding: Caller-key handling: "preserve" stores keys as given;
                 "base64" URL-safe-base64-encodes them. The deprecated default,
@@ -734,7 +737,7 @@ class AzureSearch(VectorStore):
                 additional_fields = {
                     k: v
                     for k, v in metadata.items()
-                    if k in [x.name for x in self.fields]
+                    if k != self._field_names.id and k in [x.name for x in self.fields]
                 }
                 doc.update(additional_fields)
             data.append(doc)
@@ -772,7 +775,8 @@ class AzureSearch(VectorStore):
 
         Args:
             text_embeddings: Iterable of text and embedding pairs.
-            metadatas: Optional list of metadata dicts.
+            metadatas: Optional list of metadata dicts. A value named after the
+                index key is serialized with the metadata but does not replace the key.
             keys: Optional list of caller-supplied keys; otherwise generates UUIDs.
             key_encoding: Caller-key handling: "preserve" stores keys as given;
                 "base64" URL-safe-base64-encodes them. The deprecated default,
@@ -811,7 +815,7 @@ class AzureSearch(VectorStore):
                 additional_fields = {
                     k: v
                     for k, v in metadata.items()
-                    if k in [x.name for x in self.fields]
+                    if k != self._field_names.id and k in [x.name for x in self.fields]
                 }
                 doc.update(additional_fields)
             data.append(doc)
