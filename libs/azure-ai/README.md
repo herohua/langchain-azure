@@ -401,13 +401,17 @@ The Responses host uses one conversation-state source per graph. The policy depe
 | Graph compiled with a checkpointer | LangGraph checkpoint state keyed by the conversation/thread ID and, when available, the platform-provided user partition key | Current request input only |
 | Graph without a checkpointer | Responses transcript history from the underlying response provider | Prior Responses history plus current input |
 
-Checkpointed multi-turn conversations use an explicit `conversation.id`
-or run with `steerable_conversations=True`. Both modes are linear and preserve
-the latest LangGraph checkpoint for subsequent turns.
+For ordinary checkpointed continuation, send a stored parent response's ID as
+`previous_response_id` on the next request, without `conversation`, steering,
+or branching. The host uses the parent's saved checkpoint when available.
+Alternatively, use an explicit `conversation.id` or enable steering to
+continue a conversation chain. See the [Responses protocol guide](https://github.com/langchain-ai/langchain-azure/blob/main/libs/azure-ai/docs/hosting/responses.md#3-conversation-and-state)
+for checkpoint retention and fallback rules.
 
 **[Experimental] Response branching:** Enable `enable_response_branching=True`
 with a history-preserving checkpointer to branch from a completed response
-using `previous_response_id`. Enabling it emits an `ExperimentalWarning`. See the
+using `previous_response_id`, with stricter parent and checkpoint requirements
+than ordinary continuation. Enabling it emits an `ExperimentalWarning`. See the
 [branching sample](https://github.com/langchain-ai/langchain-azure/blob/main/samples/hosting/langgraph-hosted-agents/responses/13_branching/README.md)
 for branching, rewind, regeneration, and setup requirements.
 
