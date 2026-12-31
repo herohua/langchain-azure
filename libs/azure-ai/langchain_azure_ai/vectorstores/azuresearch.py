@@ -587,16 +587,23 @@ class AzureSearch(VectorStore):
                 removed in the next major release. Generated UUID keys are always
                 URL-safe-base64-encoded. Use "base64" to update encoded keys in an
                 existing index, or "preserve" for consistent unencoded keys.
-            **kwargs: Additional keyword arguments, including document IDs.
+            **kwargs: Additional keyword arguments, including document IDs. If
+                provided, IDs must match the number of texts and embeddings,
+                even when keys are supplied.
 
         Returns:
             List of stored IDs.
 
         Raises:
-            ValueError: If key_encoding is unknown.
+            ValueError: If key_encoding is unknown or the ID count does not
+                match the text or embedding count.
             LangChainException: If an upload fails.
         """
         texts = list(texts)
+        document_ids = kwargs.get("ids")
+        if document_ids is not None and len(document_ids) != len(texts):
+            raise ValueError("The number of IDs must match the number of texts.")
+
         # batching support if embedding function is an Embeddings object
         if isinstance(self.embedding_function, Embeddings):
             try:
@@ -606,6 +613,9 @@ class AzureSearch(VectorStore):
         else:
             embeddings = [self.embedding_function(x) for x in texts]
 
+        if document_ids is not None and len(document_ids) != len(embeddings):
+            raise ValueError("The number of IDs must match the number of embeddings.")
+
         if len(embeddings) == 0:
             logger.debug("Nothing to insert, skipping.")
             return []
@@ -613,8 +623,8 @@ class AzureSearch(VectorStore):
         # when `keys` are not passed in and there is `ids` in kwargs, use those instead
         # base class expects `ids` passed in rather than `keys`
         # https://github.com/langchain-ai/langchain/blob/4cdaca67dc51dba887289f56c6fead3c1a52f97d/libs/core/langchain_core/vectorstores/base.py#L65
-        if (not keys) and ("ids" in kwargs) and (len(kwargs["ids"]) == len(embeddings)):
-            keys = kwargs["ids"]
+        if not keys and document_ids is not None:
+            keys = document_ids
 
         return self.add_embeddings(
             zip(texts, embeddings), metadatas, keys=keys, key_encoding=key_encoding
@@ -641,16 +651,23 @@ class AzureSearch(VectorStore):
                 removed in the next major release. Generated UUID keys are always
                 URL-safe-base64-encoded. Use "base64" to update encoded keys in an
                 existing index, or "preserve" for consistent unencoded keys.
-            **kwargs: Additional keyword arguments, including document IDs.
+            **kwargs: Additional keyword arguments, including document IDs. If
+                provided, IDs must match the number of texts and embeddings,
+                even when keys are supplied.
 
         Returns:
             List of IDs for the added texts.
 
         Raises:
-            ValueError: If key_encoding is unknown.
+            ValueError: If key_encoding is unknown or the ID count does not
+                match the text or embedding count.
             LangChainException: If an upload fails.
         """
         texts = list(texts)
+        document_ids = kwargs.get("ids")
+        if document_ids is not None and len(document_ids) != len(texts):
+            raise ValueError("The number of IDs must match the number of texts.")
+
         if isinstance(self.embedding_function, Embeddings):
             try:
                 embeddings = await self.embedding_function.aembed_documents(texts)
@@ -668,6 +685,9 @@ class AzureSearch(VectorStore):
             else:
                 embeddings = [self.embedding_function(x) for x in texts]
 
+        if document_ids is not None and len(document_ids) != len(embeddings):
+            raise ValueError("The number of IDs must match the number of embeddings.")
+
         if len(embeddings) == 0:
             logger.debug("Nothing to insert, skipping.")
             return []
@@ -675,8 +695,8 @@ class AzureSearch(VectorStore):
         # when `keys` are not passed in and there is `ids` in kwargs, use those instead
         # base class expects `ids` passed in rather than `keys`
         # https://github.com/langchain-ai/langchain/blob/4cdaca67dc51dba887289f56c6fead3c1a52f97d/libs/core/langchain_core/vectorstores/base.py#L65
-        if (not keys) and ("ids" in kwargs) and (len(kwargs["ids"]) == len(embeddings)):
-            keys = kwargs["ids"]
+        if not keys and document_ids is not None:
+            keys = document_ids
 
         return await self.aadd_embeddings(
             zip(texts, embeddings), metadatas, keys=keys, key_encoding=key_encoding
