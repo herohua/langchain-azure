@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import sys
 from enum import Enum
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List, Optional
+from unittest.mock import Mock
 
+import pytest
 from langchain_core.documents import Document
 from langchain_core.outputs import Generation
 
@@ -51,6 +53,7 @@ class FakeCollection:
 
     def __init__(self) -> None:
         self.docs: List[Dict[str, Any]] = []
+        self.database = SimpleNamespace(client=Mock())
         # Cosine similarity the fake vector index reports for the next
         # `similarity_search` call, i.e. how close the query embedding
         # actually is to the nearest stored document. Defaults to a perfect
@@ -150,6 +153,7 @@ sys.modules.setdefault("langchain_azure_cosmosdb", _make_cosmosdb_stub())
 
 from langchain_azure_ai.vectorstores.cache import (  # noqa: E402
     AzureCosmosDBMongoVCoreSemanticCache,
+    AzureDocumentDBVectorSearch,
 )
 
 
@@ -197,6 +201,73 @@ def test_clear_only_removes_entries_for_the_given_llm_string() -> None:
 
     assert cache.lookup("what is 2+2?", "model-a") is None
     assert cache.lookup("what is 2+2?", "model-b") == [Generation(text="four")]
+
+
+@pytest.mark.parametrize("use_client", [True, False])
+def test_clear_from_fresh_instance_without_creating_an_index(
+    use_client: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collection = FakeCollection()
+    writer = _make_cache(collection)
+    writer.update("what is 2+2?", "model-a", [Generation(text="4")])
+    writer.update("what is 2+2?", "model-b", [Generation(text="four")])
+
+    cache = _make_cache(collection)
+    if not use_client:
+        cache.cosmosdb_client = None
+    factory = Mock(return_value=SimpleNamespace(get_collection=lambda: collection))
+    monkeypatch.setattr(
+        AzureDocumentDBVectorSearch, "from_connection_string", factory, raising=False
+    )
+    monkeypatch.setattr(
+        AzureDocumentDBVectorSearch, "index_exists", Mock(side_effect=AssertionError)
+    )
+    monkeypatch.setattr(
+        AzureDocumentDBVectorSearch, "create_index", Mock(side_effect=AssertionError)
+    )
+
+    cache.clear(llm_string="model-a")
+
+    assert [doc["metadata"]["llm_string"] for doc in collection.docs] == ["model-b"]
+    assert writer.lookup("what is 2+2?", "model-a") is None
+    assert writer.lookup("what is 2+2?", "model-b") == [Generation(text="four")]
+    if not use_client:
+        factory.assert_called_once_with(
+            connection_string=cache.cosmosdb_connection_string,
+            namespace="db.coll",
+            embedding=cache.embedding,
+            index_name=cache._index_name("model-a"),
+            application_name=cache.application_name,
+        )
+        collection.database.client.close.assert_called_once_with()
+    else:
+        factory.assert_not_called()
+        collection.database.client.close.assert_not_called()
+
+
+@pytest.mark.parametrize("use_client", [True, False])
+def test_clear_propagates_deletion_failure_and_closes_owned_client(
+    use_client: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collection = FakeCollection()
+    cache = _make_cache(collection)
+    if not use_client:
+        cache.cosmosdb_client = None
+    monkeypatch.setattr(
+        AzureDocumentDBVectorSearch,
+        "from_connection_string",
+        Mock(return_value=SimpleNamespace(get_collection=lambda: collection)),
+        raising=False,
+    )
+    monkeypatch.setattr(collection, "delete_many", Mock(side_effect=RuntimeError))
+
+    with pytest.raises(RuntimeError):
+        cache.clear(llm_string="model-a")
+
+    if use_client:
+        collection.database.client.close.assert_not_called()
+    else:
+        collection.database.client.close.assert_called_once_with()
 
 
 def test_update_then_lookup_round_trips_for_the_same_llm_string() -> None:

@@ -370,13 +370,32 @@ class AzureCosmosDBMongoVCoreSemanticCache(BaseCache):
         llm_cache.add_texts(texts=[prompt], metadatas=[metadata])
 
     def clear(self, **kwargs: Any) -> None:
-        """Clear semantic cache for a given llm_string."""
+        """Clear persisted entries for a given model without creating an index.
+
+        Args:
+            **kwargs: Must include ``llm_string``, the model configuration to clear.
+        """
         llm_string = kwargs["llm_string"]
         index_name = self._index_name(llm_string)
+        owns_client = False
         if index_name in self._cache_dict:
-            self._cache_dict[index_name].get_collection().delete_many(
-                {"metadata.llm_string": llm_string}
-            )
+            collection = self._cache_dict[index_name].get_collection()
+        elif self.cosmosdb_client:
+            collection = self.cosmosdb_client[self.database_name][self.collection_name]
+        else:
+            collection = AzureDocumentDBVectorSearch.from_connection_string(
+                connection_string=self.cosmosdb_connection_string,
+                namespace=self.database_name + "." + self.collection_name,
+                embedding=self.embedding,
+                index_name=index_name,
+                application_name=self.application_name,
+            ).get_collection()
+            owns_client = True
+        try:
+            collection.delete_many({"metadata.llm_string": llm_string})
+        finally:
+            if owns_client:
+                collection.database.client.close()
 
     @staticmethod
     def _validate_enum_value(value: Any, enum_type: Type[Enum]) -> None:
