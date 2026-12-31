@@ -5,6 +5,7 @@ AzureAIOpenAIApiChatModel and AzureAIOpenAIApiEmbeddingsModel.
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from azure.core.credentials import AccessToken, TokenCredential
 
@@ -694,3 +695,101 @@ class TestEmbeddingsPrebuiltClientOptions:
             assert client.max_retries == 9
             assert client.default_headers["X-Test"] == "1"
             assert client.default_headers["x-ms-useragent"] == "langchain-azure-ai"
+
+    @pytest.mark.parametrize(
+        "bad_option", [{"http_client": "bad"}, {"http_async_client": "bad"}]
+    )
+    def test_invalid_http_client_types_raise_error(self, bad_option: dict) -> None:
+        from langchain_azure_ai.embeddings.openai import (
+            AzureAIOpenAIApiEmbeddingsModel,
+        )
+
+        with pytest.raises(TypeError, match="http_client"):
+            AzureAIOpenAIApiEmbeddingsModel(
+                model="text-embedding-3-small",
+                endpoint="https://res.services.ai.azure.com/openai/v1",
+                credential="".join(("fake", "-key")),
+                api_version="2025-01-01",
+                **bad_option,
+            )
+
+    @pytest.mark.parametrize(
+        "case", ["endpoint_key_api_version", "endpoint_token", "project_endpoint"]
+    )
+    @pytest.mark.parametrize("supplied", ["sync", "async", "both", "neither"])
+    async def test_http_clients_are_used_for_requests(
+        self, case: str, supplied: str
+    ) -> None:
+        from langchain_azure_ai.embeddings.openai import (
+            AzureAIOpenAIApiEmbeddingsModel,
+        )
+
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"index": 0, "embedding": [1.0, 2.0]}],
+                },
+            )
+
+        if case == "project_endpoint":
+            endpoint_options: dict[str, Any] = {
+                "project_endpoint": "https://res.services.ai.azure.com/api/projects/proj",
+                "credential": _FakeTokenCredential(),
+            }
+        else:
+            endpoint_options = {
+                "endpoint": "https://res.services.ai.azure.com/openai/v1",
+                "credential": (
+                    "".join(("fake", "-key"))
+                    if case == "endpoint_key_api_version"
+                    else _FakeTokenCredential()
+                ),
+            }
+            if case == "endpoint_key_api_version":
+                endpoint_options["api_version"] = "2025-01-01"
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as sync_http:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(respond)
+            ) as async_http:
+                options: dict[str, Any] = {}
+                if supplied in ("sync", "both"):
+                    options["http_client"] = sync_http
+                if supplied in ("async", "both"):
+                    options["http_async_client"] = async_http
+                m = AzureAIOpenAIApiEmbeddingsModel(
+                    model="text-embedding-3-small",
+                    check_embedding_ctx_length=False,
+                    default_headers={"X-Test": "1"},
+                    default_query={"foo": "bar"},
+                    **options,
+                    **endpoint_options,
+                )
+
+                if "http_client" in options:
+                    assert m.client._client._client is sync_http
+                    assert m.embed_query("hi") == [1.0, 2.0]
+                else:
+                    assert not isinstance(
+                        m.client._client._client._transport, httpx.MockTransport
+                    )
+                if "http_async_client" in options:
+                    assert m.async_client._client._client is async_http
+                    assert await m.aembed_query("hi") == [1.0, 2.0]
+                else:
+                    assert not isinstance(
+                        m.async_client._client._client._transport, httpx.MockTransport
+                    )
+
+        assert len(requests) == len(options)
+        for request in requests:
+            assert request.headers["x-ms-useragent"] == "langchain-azure-ai"
+            assert request.headers["x-test"] == "1"
+            assert request.url.params["foo"] == "bar"
+            if case == "endpoint_key_api_version":
+                assert request.url.params["api-version"] == "2025-01-01"
