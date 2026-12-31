@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -240,80 +240,129 @@ class TestSpeechToText:
         mock_dl.assert_called_once_with("https://example.com/audio.wav")
         mock_sdk.AudioConfig.assert_called_once_with(filename=str(downloaded))
 
-    def test_remote_url_deletes_downloaded_temp_file(self) -> None:
+    @pytest.mark.parametrize("recognition_fails", [False, True])
+    def test_remote_file_lifetime(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recognition_fails: bool
+    ) -> None:
         tool, _, _ = _make_tool()
-        fd, downloaded = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
-        with open(downloaded, "wb") as audio:
-            audio.write(b"RIFF")
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        captured_paths: list[Path] = []
 
-        try:
-            with (
-                patch(
-                    "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
-                ) as mock_sdk,
-                patch.object(tool, "_download_audio", return_value=downloaded),
-                patch.object(tool, "_continuous_recognize", return_value="ok"),
-            ):
-                mock_sdk.AudioConfig.return_value = MagicMock()
-                mock_sdk.SpeechRecognizer.return_value = MagicMock()
-                assert tool._speech_to_text("https://example.com/audio.wav") == "ok"
+        def recognize(recognizer: Any) -> str:
+            path = captured_paths[0]
+            assert path.is_file()
+            assert path.read_bytes() == b"audio"
+            if recognition_fails:
+                raise ValueError("recognition failed")
+            return "recognized"
 
-            assert not os.path.exists(downloaded)
-        finally:
-            if os.path.exists(downloaded):
-                os.unlink(downloaded)
-
-    def test_remote_url_deletes_temp_file_when_recognition_fails(self) -> None:
-        tool, _, _ = _make_tool()
-        fd, downloaded = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
-
-        try:
-            with (
-                patch(
-                    "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
-                ) as mock_sdk,
-                patch.object(tool, "_download_audio", return_value=downloaded),
-                patch.object(
-                    tool, "_continuous_recognize", side_effect=RuntimeError("canceled")
-                ),
-            ):
-                mock_sdk.AudioConfig.return_value = MagicMock()
-                mock_sdk.SpeechRecognizer.return_value = MagicMock()
-                with pytest.raises(RuntimeError, match="canceled"):
-                    tool._speech_to_text("https://example.com/audio.wav")
-
-            assert not os.path.exists(downloaded)
-        finally:
-            if os.path.exists(downloaded):
-                os.unlink(downloaded)
-
-    def test_download_failure_deletes_partial_temp_file(self) -> None:
-        tool, _, _ = _make_tool()
-        created: list[str] = []
-        real_mkstemp = tempfile.mkstemp
-
-        def tracking_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
-            fd, path = real_mkstemp(*args, **kwargs)
-            created.append(path)
-            return fd, path
+        def audio_config(*, filename: str) -> MagicMock:
+            captured_paths.append(Path(filename))
+            return MagicMock()
 
         with (
             patch(
-                "langchain_azure_ai.tools.services.speech_to_text.tempfile.mkstemp",
-                side_effect=tracking_mkstemp,
+                "langchain_azure_ai.tools.services.speech_to_text.urllib.request.urlopen",
+                return_value=BytesIO(b"audio"),
             ),
             patch(
-                "langchain_azure_ai.tools.services.speech_to_text.urllib.request.urlopen",
-                side_effect=OSError("network down"),
-            ),
+                "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
+            ) as mock_sdk,
+            patch.object(tool, "_continuous_recognize", side_effect=recognize),
         ):
-            with pytest.raises(OSError, match="network down"):
-                tool._download_audio("https://example.com/audio.wav")
+            mock_sdk.AudioConfig.side_effect = audio_config
+            if recognition_fails:
+                with pytest.raises(RuntimeError, match="recognition failed"):
+                    tool._run("https://example.com/audio.wav")
+            else:
+                assert tool._run("https://example.com/audio.wav") == "recognized"
 
-        assert created
-        assert not os.path.exists(created[0])
+        assert len(captured_paths) == 1
+        assert not captured_paths[0].exists()
+
+    @pytest.mark.parametrize("failure_stage", ["audio_config", "recognizer"])
+    def test_remote_file_removed_when_sdk_setup_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
+    ) -> None:
+        tool, _, _ = _make_tool()
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        captured_paths: list[Path] = []
+
+        def audio_config(*, filename: str) -> MagicMock:
+            path = Path(filename)
+            captured_paths.append(path)
+            assert path.read_bytes() == b"audio"
+            if failure_stage == "audio_config":
+                raise ValueError("SDK setup failed")
+            return MagicMock()
+
+        with (
+            patch(
+                "langchain_azure_ai.tools.services.speech_to_text.urllib.request.urlopen",
+                return_value=BytesIO(b"audio"),
+            ),
+            patch(
+                "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
+            ) as mock_sdk,
+        ):
+            mock_sdk.AudioConfig.side_effect = audio_config
+            if failure_stage == "recognizer":
+                mock_sdk.SpeechRecognizer.side_effect = ValueError("SDK setup failed")
+            with pytest.raises(RuntimeError, match="SDK setup failed"):
+                tool._run("https://example.com/audio.wav")
+
+        assert len(captured_paths) == 1
+        assert not captured_paths[0].exists()
+
+    @pytest.mark.parametrize("fail_during_read", [False, True])
+    def test_failed_download_removes_temporary_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_during_read: bool
+    ) -> None:
+        tool, _, _ = _make_tool()
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        response = MagicMock()
+        response.__enter__.return_value.read.side_effect = OSError("download failed")
+
+        def download(url: str) -> Any:
+            assert len(list(tmp_path.iterdir())) == 1
+            if not fail_during_read:
+                raise OSError("download failed")
+            return response
+
+        with patch(
+            "langchain_azure_ai.tools.services.speech_to_text.urllib.request.urlopen",
+            side_effect=download,
+        ):
+            with pytest.raises(RuntimeError, match="download failed"):
+                tool._run("https://example.com/audio.wav")
+
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("recognition_fails", [False, True])
+    def test_caller_owned_file_is_preserved(
+        self, tmp_path: Path, recognition_fails: bool
+    ) -> None:
+        tool, _, _ = _make_tool()
+        local_file = tmp_path / "audio.wav"
+        local_file.write_bytes(b"caller audio")
+
+        def recognize(recognizer: Any) -> str:
+            assert local_file.read_bytes() == b"caller audio"
+            if recognition_fails:
+                raise ValueError("recognition failed")
+            return "recognized"
+
+        with (
+            patch("langchain_azure_ai.tools.services.speech_to_text.speechsdk"),
+            patch.object(tool, "_continuous_recognize", side_effect=recognize),
+        ):
+            if recognition_fails:
+                with pytest.raises(RuntimeError, match="recognition failed"):
+                    tool._run(str(local_file))
+            else:
+                assert tool._run(str(local_file)) == "recognized"
+
+        assert local_file.read_bytes() == b"caller audio"
 
     def test_run_returns_transcription(self) -> None:
         tool, _, _ = _make_tool()

@@ -42,6 +42,10 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
     ``project_endpoint`` parameter (or ``AZURE_AI_PROJECT_ENDPOINT`` env var)
     to resolve the endpoint automatically from an Azure AI Foundry project.
 
+    The tool cleans up temporary audio downloads after transcription or a
+    failure, and logs a warning if it cannot remove a file. Caller-owned
+    local files are not removed.
+
     .. tip::
 
         The endpoint URL for a regional Speech resource follows the pattern
@@ -119,10 +123,9 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
         name = url.split("?")[0].rstrip("/").split("/")[-1]
         suffix = ("." + name.rsplit(".", 1)[-1]) if "." in name else ".audio"
         fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-        os.close(fd)
         try:
-            with urllib.request.urlopen(url) as response:  # noqa: S310
-                with open(tmp_path, "wb") as f:
+            with os.fdopen(fd, "wb") as f:
+                with urllib.request.urlopen(url) as response:  # noqa: S310
                     f.write(response.read())
         except BaseException:
             self._delete_temp_audio(tmp_path)
