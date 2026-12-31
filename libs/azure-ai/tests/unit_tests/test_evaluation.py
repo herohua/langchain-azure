@@ -32,6 +32,23 @@ class TestMessagesToFoundryFormat:
         assert result["response"] == ""
         assert result["tool_definitions"] is None
 
+    @pytest.mark.parametrize(
+        "tool_defs",
+        [[], [{"name": "lookup", "parameters": {"type": "object"}}]],
+    )
+    def test_empty_messages_preserve_tool_definitions(
+        self, tool_defs: list[dict[str, Any]]
+    ) -> None:
+        from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
+
+        result = messages_to_foundry_format([], tool_definitions=tool_defs)
+
+        assert result == {
+            "query": "",
+            "response": "",
+            "tool_definitions": tool_defs,
+        }
+
     def test_simple_conversation(self) -> None:
         from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
 
@@ -348,6 +365,112 @@ class TestFoundryEvalResult:
 
 class TestFoundryEvaluator:
     """Test FoundryEvaluator (mocked — no network)."""
+
+    @pytest.mark.parametrize(
+        "evaluator_name", ["builtin.tool_call_accuracy", "builtin.tool_selection"]
+    )
+    def test_evaluate_maps_tool_definitions(self, evaluator_name: str) -> None:
+        from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
+        from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
+
+        tool_defs = [
+            {
+                "name": "lookup",
+                "description": "Look up a value",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"key": {"type": "string"}},
+                    "required": ["key"],
+                },
+            }
+        ]
+        inputs = messages_to_foundry_format(
+            [
+                HumanMessage(content="Look up alpha"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "lookup", "args": {"key": "alpha"}, "id": "call_1"}
+                    ],
+                ),
+            ],
+            tool_definitions=tool_defs,
+        )
+        client = MagicMock()
+        client.evals.create.return_value = SimpleNamespace(id="eval-1")
+        client.evals.runs.create.return_value = SimpleNamespace(id="run-1")
+        client.evals.runs.retrieve.return_value = SimpleNamespace(status="completed")
+        client.evals.runs.output_items.list.return_value = [
+            SimpleNamespace(results=[SimpleNamespace(passed=True)])
+        ]
+        evaluator = FoundryEvaluator(
+            project_endpoint="https://test.endpoint",
+            evaluator_name=evaluator_name,
+            deployment_name="test-model",
+            credential=object(),
+        )
+
+        with patch.object(evaluator, "_get_client", return_value=(None, client)):
+            result = evaluator.evaluate(**inputs)
+
+        criterion = client.evals.create.call_args.kwargs["testing_criteria"][0]
+        item = client.evals.runs.create.call_args.kwargs["data_source"]["source"][
+            "content"
+        ][0]["item"]
+        assert criterion["data_mapping"].get("tool_definitions") == (
+            "{{item.tool_definitions}}"
+        )
+        assert item["tool_definitions"] == tool_defs
+        assert item["response"][0]["content"][0]["name"] == "lookup"
+        assert result.passed is True
+
+    def test_evaluate_without_tool_definitions(self) -> None:
+        from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
+
+        client = MagicMock()
+        client.evals.create.return_value = SimpleNamespace(id="eval-1")
+        client.evals.runs.create.return_value = SimpleNamespace(id="run-1")
+        client.evals.runs.retrieve.return_value = SimpleNamespace(status="completed")
+        client.evals.runs.output_items.list.return_value = [
+            SimpleNamespace(results=[SimpleNamespace(passed=True)])
+        ]
+        evaluator = FoundryEvaluator(
+            project_endpoint="https://test.endpoint",
+            evaluator_name="builtin.coherence",
+            deployment_name="test-model",
+            credential=object(),
+        )
+
+        with patch.object(evaluator, "_get_client", return_value=(None, client)):
+            result = evaluator.evaluate(query="Question", response="Answer")
+            evaluator.evaluate(
+                query="Question",
+                response="Answer",
+                tool_definitions=[{"name": "lookup"}],
+            )
+            evaluator.evaluate(query="Question", response="Answer", tool_definitions={})
+
+        calls = client.evals.runs.create.call_args_list
+        item = calls[0].kwargs["data_source"]["source"]["content"][0]["item"]
+        assert item["query"] == "Question"
+        assert item["response"] == "Answer"
+        assert "tool_definitions" not in item
+        assert calls[1].kwargs["data_source"]["source"]["content"][0]["item"][
+            "tool_definitions"
+        ] == [{"name": "lookup"}]
+        assert (
+            calls[2].kwargs["data_source"]["source"]["content"][0]["item"][
+                "tool_definitions"
+            ]
+            == {}
+        )
+        client.evals.create.assert_called_once()
+        criterion = client.evals.create.call_args.kwargs["testing_criteria"][0]
+        assert criterion["data_mapping"] == {
+            "query": "{{item.query}}",
+            "response": "{{item.response}}",
+        }
+        assert result.passed is True
 
     def test_init(self) -> None:
         from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
