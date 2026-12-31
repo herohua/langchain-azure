@@ -1086,24 +1086,21 @@ def test_azure_search_key_takes_precedence_over_azure_credential() -> None:
 
 @pytest.mark.requires("azure.search.documents")
 @pytest.mark.parametrize("use_async", [False, True])
-async def test_from_embeddings_accepts_constructor_kwargs(use_async: bool) -> None:
-    """Constructor options must not be forwarded to `add_embeddings`."""
+@pytest.mark.parametrize(
+    ("key_encoding", "sync_key", "async_key"),
+    [
+        (None, "doc-1", "ZG9jLTE="),
+        ("preserve", "doc-1", "doc-1"),
+        ("base64", "ZG9jLTE=", "ZG9jLTE="),
+    ],
+)
+async def test_from_embeddings_accepts_constructor_kwargs(
+    use_async: bool, key_encoding: Optional[str], sync_key: str, async_key: str
+) -> None:
+    """Factories honor upload key policies without forwarding constructor options."""
     from azure.search.documents import SearchClient
     from azure.search.documents.aio import SearchClient as AsyncSearchClient
     from azure.search.documents.indexes import SearchIndexClient
-
-    class Response:
-        succeeded = True
-
-    def mock_upload_documents(
-        self: SearchClient, documents: List[object]
-    ) -> List[Response]:
-        return [Response() for _ in documents]
-
-    async def mock_async_upload_documents(
-        self: AsyncSearchClient, documents: List[object]
-    ) -> List[Response]:
-        return [Response() for _ in documents]
 
     add_method = "aadd_embeddings" if use_async else "add_embeddings"
     text_embeddings = [("hello world", DEFAULT_EMBEDDING_MODEL.embed_query("hello"))]
@@ -1114,6 +1111,11 @@ async def test_from_embeddings_accepts_constructor_kwargs(use_async: bool) -> No
         "search_type": "similarity",
         "keys": ["doc-1"],
     }
+    if key_encoding is not None:
+        kwargs["key_encoding"] = key_encoding
+
+    sync_upload = Mock(return_value=[Mock(succeeded=True)])
+    async_upload = AsyncMock(return_value=[Mock(succeeded=True)])
 
     with (
         patch.object(
@@ -1122,10 +1124,8 @@ async def test_from_embeddings_accepts_constructor_kwargs(use_async: bool) -> No
             autospec=True,
             side_effect=getattr(AzureSearch, add_method),
         ) as add_embeddings,
-        patch.object(SearchClient, "upload_documents", mock_upload_documents),
-        patch.object(
-            AsyncSearchClient, "upload_documents", mock_async_upload_documents
-        ),
+        patch.object(SearchClient, "upload_documents", sync_upload),
+        patch.object(AsyncSearchClient, "upload_documents", async_upload),
         patch.object(SearchIndexClient, "get_index", mock_default_index),
     ):
         if use_async:
@@ -1137,8 +1137,60 @@ async def test_from_embeddings_accepts_constructor_kwargs(use_async: bool) -> No
                 text_embeddings, DEFAULT_EMBEDDING_MODEL, **kwargs
             )
 
+    if use_async:
+        async_upload.assert_awaited_once()
+        assert [doc["id"] for doc in async_upload.call_args.kwargs["documents"]] == [
+            async_key
+        ]
+    else:
+        sync_upload.assert_called_once()
+        assert [doc["id"] for doc in sync_upload.call_args.kwargs["documents"]] == [
+            sync_key
+        ]
     assert vector_store.search_type == "similarity"
-    assert add_embeddings.call_args.kwargs == {"keys": ["doc-1"]}
+    assert add_embeddings.call_args.kwargs == {
+        "keys": ["doc-1"],
+        "key_encoding": key_encoding or "legacy",
+    }
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_from_embeddings_rejects_invalid_key_encoding_before_index_access(
+    use_async: bool,
+) -> None:
+    """An invalid key policy must not look up or create a missing index."""
+    from azure.core.exceptions import ResourceNotFoundError
+    from azure.search.documents.indexes import SearchIndexClient
+
+    text_embeddings = [("hello world", DEFAULT_EMBEDDING_MODEL.embed_query("hello"))]
+    kwargs: Dict[str, Any] = {
+        "azure_search_endpoint": DEFAULT_ENDPOINT,
+        "azure_search_key": DEFAULT_KEY,
+        "keys": ["doc-1"],
+        "key_encoding": "invalid",
+    }
+
+    with (
+        patch.object(
+            SearchIndexClient,
+            "get_index",
+            side_effect=[ResourceNotFoundError(), mock_default_index()],
+        ) as get_index,
+        patch.object(SearchIndexClient, "create_index") as create_index,
+        pytest.raises(ValueError, match="Unknown key_encoding: 'invalid'"),
+    ):
+        if use_async:
+            await AzureSearch.afrom_embeddings(
+                text_embeddings, DEFAULT_EMBEDDING_MODEL, **kwargs
+            )
+        else:
+            AzureSearch.from_embeddings(
+                text_embeddings, DEFAULT_EMBEDDING_MODEL, **kwargs
+            )
+
+    assert create_index.call_count == 0
+    get_index.assert_not_called()
 
 
 @pytest.mark.requires("azure.search.documents")
