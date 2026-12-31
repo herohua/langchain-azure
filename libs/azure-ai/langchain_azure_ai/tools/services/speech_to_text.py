@@ -42,8 +42,9 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
     ``project_endpoint`` parameter (or ``AZURE_AI_PROJECT_ENDPOINT`` env var)
     to resolve the endpoint automatically from an Azure AI Foundry project.
 
-    Remote audio is downloaded to a temporary file that is removed after
-    transcription or an error. Local audio files are left untouched.
+    The tool cleans up temporary audio downloads after transcription or a
+    failure, and logs a warning if it cannot remove a file. Caller-owned
+    local files are not removed.
 
     .. tip::
 
@@ -127,9 +128,18 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
                 with urllib.request.urlopen(url) as response:  # noqa: S310
                     f.write(response.read())
         except BaseException:
-            os.unlink(tmp_path)
+            self._delete_temp_audio(tmp_path)
             raise
         return tmp_path
+
+    def _delete_temp_audio(self, tmp_path: str) -> None:
+        """Delete a downloaded audio file, ignoring a missing path."""
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            return
+        except OSError as ex:
+            logger.warning("Failed to delete temporary file %s: %s", tmp_path, ex)
 
     def _continuous_recognize(self, speech_recognizer: Any) -> str:
         """Run continuous recognition and return the full transcription."""
@@ -160,9 +170,14 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
     def _speech_to_text(self, audio_path: str) -> str:
         """Transcribe *audio_path* (local file or URL) to text."""
         src_type = self._detect_source_type(audio_path)
-        tmp_path = self._download_audio(audio_path) if src_type == "remote" else None
+        tmp_path: Optional[str] = None
         try:
-            audio_config = speechsdk.AudioConfig(filename=tmp_path or audio_path)
+            if src_type == "local":
+                audio_config = speechsdk.AudioConfig(filename=audio_path)
+            else:
+                tmp_path = self._download_audio(audio_path)
+                audio_config = speechsdk.AudioConfig(filename=tmp_path)
+
             self._speech_config.speech_recognition_language = self.speech_language
             speech_recognizer = speechsdk.SpeechRecognizer(
                 speech_config=self._speech_config,
@@ -171,7 +186,7 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
             return self._continuous_recognize(speech_recognizer)
         finally:
             if tmp_path is not None:
-                os.unlink(tmp_path)
+                self._delete_temp_audio(tmp_path)
 
     def _run(
         self,

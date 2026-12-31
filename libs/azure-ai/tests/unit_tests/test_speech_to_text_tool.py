@@ -219,7 +219,7 @@ class TestSpeechToText:
     def test_remote_url_downloads_and_transcribes(self, tmp_path: Path) -> None:
         tool, _, _ = _make_tool()
         downloaded = tmp_path / "downloaded.wav"
-        downloaded.write_bytes(b"audio")
+        downloaded.write_bytes(b"RIFF")
 
         with (
             patch(

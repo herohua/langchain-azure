@@ -33,6 +33,29 @@ except importlib.metadata.PackageNotFoundError:
     _PACKAGE_VERSION = "0.0.0"
 _USER_AGENT = f"{_PACKAGE_NAME}/{_PACKAGE_VERSION}"
 
+# Built-in evaluators that read ``tool_definitions``. Most tool evaluators cannot
+# score without them. Others, such as ``builtin.coherence``, have no such input.
+# https://learn.microsoft.com/azure/foundry/concepts/evaluation-evaluators/agent-evaluators
+_TOOL_DEFINITION_EVALUATORS = frozenset(
+    {
+        "builtin.groundedness",
+        "builtin.intent_resolution",
+        "builtin.output_quality",
+        "builtin.task_adherence",
+        "builtin.task_completion",
+        "builtin.tool_call_accuracy",
+        "builtin.tool_call_success",
+        "builtin.tool_input_accuracy",
+        "builtin.tool_output_utilization",
+        "builtin.tool_selection",
+        "builtin.tool_use_quality",
+    }
+)
+
+
+# A run in one of these states no longer changes.
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "canceled"})
+
 
 def _apply_label_override(passed: bool, label: str | None) -> bool:
     """Normalize pass/fail labels into the returned pass state."""
@@ -45,6 +68,35 @@ def _apply_label_override(passed: bool, label: str | None) -> bool:
     if normalized in {"fail", "failed"}:
         return False
     return passed
+
+
+def _read_result(
+    result: Any,
+) -> tuple[bool | None, float | None, str | None, str | None]:
+    """Read ``(passed, score, label, explanation)`` from one evaluator result.
+
+    An evaluator that fails or does not apply returns null for ``passed`` and
+    ``label``, and puts an error message in ``sample``.
+    """
+    passed = getattr(result, "passed", None)
+    score = getattr(result, "score", None)
+    label = getattr(result, "label", None)
+    reason = getattr(result, "reason", None)
+
+    if label is None and getattr(result, "status", None) == "skipped":
+        label = "skipped"
+
+    if reason is None:
+        sample = getattr(result, "sample", None)
+        error = sample.get("error") if isinstance(sample, dict) else None
+        reason = error.get("message") if isinstance(error, dict) else None
+
+    return (
+        None if passed is None else bool(passed),
+        None if score is None else float(score),
+        None if label is None else str(label),
+        None if reason is None else str(reason),
+    )
 
 
 @dataclass
@@ -192,6 +244,13 @@ class FoundryEvaluator:
                 }
             )
 
+            data_mapping = {
+                "query": "{{item.query}}",
+                "response": "{{item.response}}",
+            }
+            if self._evaluator_name in _TOOL_DEFINITION_EVALUATORS:
+                data_mapping["tool_definitions"] = "{{item.tool_definitions}}"
+
             testing_criteria = [
                 {
                     "type": "azure_ai_evaluator",
@@ -200,10 +259,7 @@ class FoundryEvaluator:
                     "initialization_parameters": {
                         "deployment_name": self._deployment_name,
                     },
-                    "data_mapping": {
-                        "query": "{{item.query}}",
-                        "response": "{{item.response}}",
-                    },
+                    "data_mapping": data_mapping,
                 }
             ]
 
@@ -233,7 +289,8 @@ class FoundryEvaluator:
         Args:
             query: The query in Foundry format (string or message array).
             response: The response in Foundry format.
-            tool_definitions: Optional tool schemas.
+            tool_definitions: Optional tool schemas. Tool evaluators such as
+                ``builtin.tool_call_accuracy`` need them to give a score.
             tracer: Optional ``AzureAIOpenTelemetryTracer`` to emit
                 evaluation events.
             run_id: Optional run ID for the tracer event.
@@ -269,6 +326,10 @@ class FoundryEvaluator:
 
         eval_id = self._ensure_eval_definition(client)
 
+        item: dict[str, Any] = {"query": query, "response": response}
+        if tool_definitions is not None:
+            item["tool_definitions"] = tool_definitions
+
         eval_run = client.evals.runs.create(
             eval_id=eval_id,
             name=f"{self._display_name}_run",
@@ -277,13 +338,7 @@ class FoundryEvaluator:
                 source=SourceFileContent(
                     type="file_content",
                     content=[
-                        SourceFileContentContent(
-                            item={
-                                "query": query,
-                                "response": response,
-                                "tool_definitions": tool_definitions,
-                            }
-                        ),
+                        SourceFileContentContent(item=item),
                     ],
                 ),
             ),
@@ -293,7 +348,7 @@ class FoundryEvaluator:
         run = eval_run
         while True:
             run = client.evals.runs.retrieve(run_id=eval_run.id, eval_id=eval_id)
-            if run.status in ("completed", "failed"):
+            if run.status in _TERMINAL_STATUSES:
                 break
 
             remaining = deadline - time.monotonic()
@@ -302,9 +357,7 @@ class FoundryEvaluator:
 
             time.sleep(min(self._poll_interval, remaining))
 
-        final_status = (
-            run.status if run.status in ("completed", "failed") else "timeout"
-        )
+        final_status = run.status if run.status in _TERMINAL_STATUSES else "timeout"
         result = self._parse_result(client, eval_id, eval_run.id, final_status)
 
         if tracer is not None:
@@ -367,7 +420,7 @@ class FoundryEvaluator:
 
         item = output_items[0]
         raw: dict[str, Any] = {}
-        passed = False
+        passed: bool | None = None
         score: float | None = None
         label: str | None = None
         explanation: str | None = None
@@ -380,45 +433,27 @@ class FoundryEvaluator:
                         if hasattr(result_item, "__iter__")
                         else {"raw": str(result_item)}
                     )
-                    if hasattr(result_item, "passed"):
-                        passed = bool(result_item.passed)
-                    if hasattr(result_item, "label"):
-                        label = str(result_item.label)
-                    if hasattr(result_item, "score"):
-                        score = (
-                            float(result_item.score)
-                            if result_item.score is not None
-                            else None
-                        )
-                    if hasattr(result_item, "reason"):
-                        explanation = str(result_item.reason)
+                    passed, score, label, explanation = _read_result(result_item)
                     break
             elif hasattr(item, "sample") and item.sample:
                 sample = item.sample
                 if hasattr(sample, "results") and sample.results:
                     for _, value in sample.results.items():
-                        if hasattr(value, "passed"):
-                            passed = bool(value.passed)
-                        if hasattr(value, "label"):
-                            label = str(value.label)
-                        if hasattr(value, "score"):
-                            score = (
-                                float(value.score) if value.score is not None else None
-                            )
-                        if hasattr(value, "reason"):
-                            explanation = str(value.reason)
+                        passed, score, label, explanation = _read_result(value)
                         break
         except Exception as e:
             LOGGER.debug("Error parsing eval result: %s", e)
             explanation = f"Parse error: {e}"
 
-        passed = _apply_label_override(passed, label)
-        if label is None:
+        if label is None and passed is not None:
             label = "pass" if passed else "fail"
+        elif label is None and score is None:
+            label = "error"
+            explanation = explanation or "Evaluator returned no verdict"
 
         return FoundryEvalResult(
             evaluator_name=self._display_name,
-            passed=passed,
+            passed=_apply_label_override(bool(passed), label),
             score=score,
             label=label,
             explanation=explanation,

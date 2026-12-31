@@ -466,6 +466,119 @@ class TestFoundryEvaluator:
         assert "timed out" in (result.explanation or "").lower()
         sleep_mock.assert_called_once_with(5.0)
 
+    def test_evaluate_stops_waiting_for_a_canceled_run(self) -> None:
+        from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
+
+        client = MagicMock()
+        client.with_options.return_value = client
+        client.evals.runs.retrieve.return_value.status = "canceled"
+        evaluator = FoundryEvaluator(
+            project_endpoint="https://test.endpoint",
+            evaluator_name="builtin.coherence",
+            deployment_name="gpt-4o",
+            credential=MagicMock(),
+        )
+
+        with (
+            patch.object(evaluator, "_get_client", return_value=(None, client)),
+            patch(
+                "langchain_azure_ai.evaluation.foundry.time.sleep",
+                side_effect=AssertionError("waited for a canceled run"),
+            ),
+        ):
+            result = evaluator.evaluate(query="q", response="r")
+
+        assert (result.passed, result.label) == (False, "error")
+        assert "Final status: canceled" in (result.explanation or "")
+
+    @pytest.mark.parametrize("in_sample", [False, True])
+    @pytest.mark.parametrize(
+        ("returned", "label", "explanation"),
+        [
+            (
+                {"status": "error", "sample": {"error": {"message": "Rate limit"}}},
+                "error",
+                "Rate limit",
+            ),
+            ({"status": "error"}, "error", "Evaluator returned no verdict"),
+            (
+                {"status": "skipped", "reason": "No tool calls"},
+                "skipped",
+                "No tool calls",
+            ),
+            ({"score": 3.0}, None, None),
+            ({"passed": False, "score": 1.0}, "fail", None),
+            ({"passed": True, "score": 5.0}, "pass", None),
+        ],
+    )
+    def test_parse_result_without_a_label(
+        self,
+        returned: dict[str, Any],
+        label: str | None,
+        explanation: str | None,
+        in_sample: bool,
+    ) -> None:
+        from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
+
+        fields = {"passed": None, "label": None, "score": None, "reason": None}
+        value = SimpleNamespace(**{**fields, **returned})
+        item = (
+            SimpleNamespace(sample=SimpleNamespace(results={"grader": value}))
+            if in_sample
+            else SimpleNamespace(results=[value])
+        )
+        client = MagicMock()
+        client.evals.runs.output_items.list.return_value = [item]
+        evaluator = FoundryEvaluator.__new__(FoundryEvaluator)
+        evaluator._display_name = "test_eval"
+
+        result = evaluator._parse_result(client, "eval-1", "run-1", "completed")
+
+        assert (result.label, result.explanation) == (label, explanation)
+        assert result.passed is (label == "pass")
+        assert result.score == returned.get("score")
+
+    @pytest.mark.parametrize(
+        ("evaluator_name", "expects_tools"),
+        [("builtin.tool_call_accuracy", True), ("builtin.coherence", False)],
+    )
+    def test_evaluator_reads_tool_definitions(
+        self, evaluator_name: str, expects_tools: bool
+    ) -> None:
+        from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
+
+        tools = [{"name": "add", "parameters": {"type": "object", "properties": {}}}]
+        client = MagicMock()
+        client.with_options.return_value = client
+        client.evals.runs.retrieve.return_value.status = "completed"
+        client.evals.runs.output_items.list.return_value = []
+        evaluator = FoundryEvaluator(
+            project_endpoint="https://test.endpoint",
+            evaluator_name=evaluator_name,
+            deployment_name="gpt-4o",
+            credential=MagicMock(),
+        )
+
+        with patch.object(evaluator, "_get_client", return_value=(None, client)):
+            evaluator.evaluate(query="q", response="r", tool_definitions=tools)
+            evaluator.evaluate(query="q", response="r")
+
+        client.evals.create.assert_called_once()
+        criterion = client.evals.create.call_args.kwargs["testing_criteria"][0]
+        expected = {"query": "{{item.query}}", "response": "{{item.response}}"}
+        if expects_tools:
+            expected["tool_definitions"] = "{{item.tool_definitions}}"
+        assert criterion["data_mapping"] == expected
+
+        items = [
+            call.kwargs["data_source"]["source"]["content"][0]["item"]
+            for call in client.evals.runs.create.call_args_list
+        ]
+        assert items == [
+            {"query": "q", "response": "r", "tool_definitions": tools},
+            {"query": "q", "response": "r"},
+        ]
+
     def test_parse_result_applies_label_override_for_sample_results(self) -> None:
         from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
 
