@@ -3,7 +3,7 @@ import base64
 import json
 import uuid
 import warnings
-from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, TypedDict
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -911,6 +911,52 @@ _RETRIEVER_SEARCH_TYPES = [
     "semantic_hybrid",
     "semantic_hybrid_score_threshold",
 ]
+
+
+class _RetrieverCallKwargs(TypedDict, total=False):
+    k: int
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("search_type", _RETRIEVER_SEARCH_TYPES)
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("search_kwargs", "call_kwargs", "expected_k"),
+    [
+        ({}, {}, 5),
+        ({"k": 2}, {}, 2),
+        ({}, {"k": 3}, 3),
+        ({"k": 2}, {"k": 3}, 3),
+    ],
+    ids=["field", "configured", "per-call", "per-call-over-configured"],
+)
+async def test_retriever_result_limit(
+    search_type: str,
+    use_async: bool,
+    search_kwargs: dict[str, int],
+    call_kwargs: _RetrieverCallKwargs,
+    expected_k: int,
+) -> None:
+    from azure.search.documents import SearchClient
+    from azure.search.documents.aio import SearchClient as AsyncSearchClient
+    from azure.search.documents.indexes import SearchIndexClient
+
+    client = AsyncSearchClient if use_async else SearchClient
+    results = EmptyAsyncSearchResults() if use_async else EmptySearchResults()
+    with (
+        patch.object(client, "search", return_value=results) as search,
+        patch.object(SearchIndexClient, "get_index", mock_default_index),
+    ):
+        retriever = create_vector_store().as_retriever(
+            search_type=search_type, k=5, search_kwargs=search_kwargs
+        )
+        if use_async:
+            await retriever.ainvoke("hello world", **call_kwargs)
+        else:
+            retriever.invoke("hello world", **call_kwargs)
+
+    assert search.call_count == 1
+    assert search.call_args.kwargs["top"] == expected_k
 
 
 @pytest.mark.requires("azure.search.documents")
