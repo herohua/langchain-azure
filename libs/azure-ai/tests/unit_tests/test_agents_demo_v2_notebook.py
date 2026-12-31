@@ -1,8 +1,4 @@
-"""Offline regression tests for the v2 router notebook.
-
-Run with ``make -C libs/azure-ai test TEST_FILE=docs/tests/test_agents_demo_v2.py``.
-Kept outside SDK unit tests because these tests require the source notebook.
-"""
+"""Offline regression tests for the v2 router notebook."""
 
 import json
 from pathlib import Path
@@ -14,6 +10,8 @@ from langchain_core.messages import HumanMessage
 from openai import OpenAI
 
 from langchain_azure_ai.agents import ResponsesAgentNode
+
+pytestmark = pytest.mark.usefixtures("socket_disabled")
 
 
 def _router_graph() -> tuple[Any, MagicMock]:
@@ -27,7 +25,7 @@ def _router_graph() -> tuple[Any, MagicMock]:
     client.get_openai_client.return_value = openai_client
 
     notebook_path = (
-        Path(__file__).resolve().parents[1] / "azure_ai_agents_demo_v2.ipynb"
+        Path(__file__).resolve().parents[2] / "docs" / "azure_ai_agents_demo_v2.ipynb"
     )
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     cell = next(cell for cell in notebook["cells"] if cell["id"] == "8464b2b4")
