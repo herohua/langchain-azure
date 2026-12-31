@@ -4,7 +4,7 @@ import json
 import uuid
 import warnings
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from pytest_socket import SocketBlockedError
@@ -760,7 +760,15 @@ def test_field_names_are_isolated_per_instance(
 
 
 @pytest.mark.requires("azure.search.documents")
-def test_semantic_hybrid_search_returns_matching_answer() -> None:
+@pytest.mark.parametrize("custom_fields", [False, True])
+@pytest.mark.parametrize("has_metadata", [False, True])
+@pytest.mark.parametrize("has_answers", [False, True])
+async def test_semantic_hybrid_search_returns_matching_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    custom_fields: bool,
+    has_metadata: bool,
+    has_answers: bool,
+) -> None:
     """`semantic_hybrid_search_with_score_and_rerank` must attach the semantic
     answer for a document's own id.
 
@@ -768,54 +776,100 @@ def test_semantic_hybrid_search_returns_matching_answer() -> None:
     being looked up in the semantic-answers map, so `answers` always came
     back empty regardless of whether the service returned one.
     """
-    import json
-
-    from azure.search.documents import SearchClient
+    from azure.search.documents import SearchItemPaged
+    from azure.search.documents.aio import AsyncSearchItemPaged
     from azure.search.documents.indexes import SearchIndexClient
+    from azure.search.documents.models import QueryAnswerResult, QueryCaptionResult
 
-    class FakeAnswer:
-        def __init__(self, key: str, text: str, highlights: str) -> None:
-            self.key = key
-            self.text = text
-            self.highlights = highlights
+    if custom_fields:
+        monkeypatch.setenv("AZURESEARCH_FIELDS_ID", "chunk_id")
+        monkeypatch.setenv("AZURESEARCH_FIELDS_CONTENT", "chunk")
+        monkeypatch.setenv("AZURESEARCH_FIELDS_CONTENT_VECTOR", "vector")
+        monkeypatch.setenv("AZURESEARCH_FIELDS_TAG", "meta")
 
-    class FakeSearchResults:
-        def __init__(
-            self, items: List[Dict[str, Any]], answers: List[FakeAnswer]
-        ) -> None:
-            self._items = items
-            self._answers = answers
+    with patch.object(SearchIndexClient, "get_index", mock_default_index):
+        vector_store = create_vector_store()
+    fields = vector_store._field_names
+    caption = QueryCaptionResult(text="caption", highlights="highlighted caption")
+    answers = (
+        [
+            QueryAnswerResult(
+                key="doc-1", text="the answer", highlights="highlighted answer"
+            ),
+            QueryAnswerResult(key="other", text="unrelated", highlights="unrelated"),
+        ]
+        if has_answers
+        else None
+    )
+    items: List[Dict[str, Any]] = []
+    for i, result_id in enumerate(["doc-1", "doc-2", None]):
+        item: Dict[str, Any] = {
+            fields.content: f"content-{i}",
+            fields.content_vector: [1.0, 1.0, 1.0, float(i)],
+            "@search.score": str(0.9 - i * 0.1),
+            "@search.reranker_score": str(2.5 - i),
+        }
+        if result_id is not None:
+            item[fields.id] = result_id
+        if has_metadata:
+            item[fields.metadata] = json.dumps({"source": f"source-{i}"})
+        else:
+            item["source"] = f"source-{i}"
+        if i == 0:
+            item["@search.captions"] = [
+                caption,
+                QueryCaptionResult(text="ignored", highlights="ignored"),
+            ]
+        elif i == 1:
+            item["@search.captions"] = []
+        items.append(item)
 
-        def __iter__(self) -> Any:
-            return iter(self._items)
-
-        def get_answers(self) -> List[FakeAnswer]:
-            return self._answers
-
-    result_item = {
-        "id": "doc-1",
-        "content": "hello world",
-        "content_vector": [1.0, 1.0, 1.0, 0.0],
-        "metadata": json.dumps({"source": "x"}),
-        "@search.score": 0.9,
-        "@search.reranker_score": 2.5,
-    }
-    answer = FakeAnswer(key="doc-1", text="the answer", highlights="the answer")
-
-    def mock_search(self: SearchClient, **kwargs: Any) -> FakeSearchResults:
-        return FakeSearchResults([dict(result_item)], [answer])
+    results = MagicMock(spec=SearchItemPaged)
+    results.__iter__.return_value = iter([dict(item) for item in items])
+    results.get_answers.return_value = answers
+    async_results = MagicMock(spec=AsyncSearchItemPaged)
+    async_results.__aiter__.return_value = [dict(item) for item in items]
+    async_results.get_answers = AsyncMock(return_value=answers)
 
     with (
-        patch.object(SearchClient, "search", mock_search),
-        patch.object(SearchIndexClient, "get_index", mock_default_index),
+        patch.object(vector_store.client, "search", return_value=results),
+        patch.object(
+            vector_store.async_client,
+            "search",
+            new=AsyncMock(return_value=async_results),
+        ),
     ):
-        vector_store = create_vector_store()
         docs = vector_store.semantic_hybrid_search_with_score_and_rerank("query")
+        async_docs = await vector_store.asemantic_hybrid_search_with_score_and_rerank(
+            "query"
+        )
 
-    assert len(docs) == 1
-    doc, _score, _reranker_score = docs[0]
-    assert doc.metadata["id"] == "doc-1"
-    assert doc.metadata["answers"] == {"text": "the answer", "highlights": "the answer"}
+    assert async_docs == docs
+    assert len(docs) == 3
+    for i, (doc, score, reranker_score) in enumerate(docs):
+        expected_metadata: Dict[str, Any] = {"source": f"source-{i}"}
+        if not has_metadata:
+            expected_metadata.update(
+                {
+                    key: value
+                    for key, value in items[i].items()
+                    if key not in (fields.id, fields.content, fields.content_vector)
+                }
+            )
+        if i < 2:
+            expected_metadata[fields.id] = f"doc-{i + 1}"
+        expected_metadata["captions"] = (
+            {"text": "caption", "highlights": "highlighted caption"} if i == 0 else {}
+        )
+        expected_metadata["answers"] = (
+            {"text": "the answer", "highlights": "highlighted answer"}
+            if i == 0 and has_answers
+            else ""
+        )
+        assert doc.page_content == f"content-{i}"
+        assert doc.metadata == expected_metadata
+        assert score == pytest.approx(0.9 - i * 0.1)
+        assert reranker_score == 2.5 - i
 
 
 @pytest.mark.requires("azure.search.documents")
@@ -861,6 +915,69 @@ def test_areorder_mmr_returns_empty_for_no_results() -> None:
         )
 
     assert asyncio.run(_run()) == []
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("ordering", [[2, 0], [1, 2, 0], [2, -1, 0], []])
+async def test_reorder_mmr_preserves_candidate_order_and_scores(
+    ordering: List[int],
+) -> None:
+    import numpy as np
+
+    from langchain_azure_ai.vectorstores.azuresearch import (
+        _areorder_results_with_maximal_marginal_relevance,
+        _reorder_results_with_maximal_marginal_relevance,
+        _resolve_field_names,
+    )
+
+    fields = _resolve_field_names()
+    vectors = [[1.0, 0.0], [0.8, 0.6], [0.0, 1.0]]
+    items = [
+        {
+            fields.id: f"doc-{i}",
+            fields.content: f"content-{i}",
+            fields.content_vector: vector,
+            fields.metadata: json.dumps({"source": f"source-{i}"}),
+            "@search.score": str(i + 0.5),
+        }
+        for i, vector in enumerate(vectors)
+    ]
+
+    async def async_results() -> AsyncIterator[Dict[str, Any]]:
+        for item in items:
+            yield dict(item)
+
+    query_embedding = np.array([1.0, 0.0])
+    with patch(
+        "langchain_azure_ai.vectorstores.azuresearch.maximal_marginal_relevance",
+        return_value=ordering,
+    ) as rank:
+        docs = _reorder_results_with_maximal_marginal_relevance(
+            iter([dict(item) for item in items]),  # type: ignore[arg-type]
+            query_embedding,
+            fields,
+            lambda_mult=0.25,
+            k=2,
+        )
+        async_docs = await _areorder_results_with_maximal_marginal_relevance(
+            async_results(),  # type: ignore[arg-type]
+            query_embedding,
+            fields,
+            lambda_mult=0.25,
+            k=2,
+        )
+
+    assert rank.call_count == 2
+    for call in rank.call_args_list:
+        assert call.args[0] is query_embedding
+        assert call.args[1] == vectors
+        assert call.kwargs == {"k": 2, "lambda_mult": 0.25}
+    expected_indices = ordering[: ordering.index(-1)] if -1 in ordering else ordering
+    assert async_docs == docs
+    assert [(doc.page_content, doc.metadata, score) for doc, score in docs] == [
+        (f"content-{i}", {fields.id: f"doc-{i}", "source": f"source-{i}"}, i + 0.5)
+        for i in expected_indices
+    ]
 
 
 @pytest.mark.requires("azure.search.documents")
