@@ -4,7 +4,15 @@ from unittest.mock import Mock, patch
 
 import pytest
 from langchain_core.chat_history import InMemoryChatMessageHistory
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from openai.types.responses import EasyInputMessageParam
 
 from langchain_azure_ai.chat_history import AzureAIMemoryChatMessageHistory
 from langchain_azure_ai.retrievers import AzureAIMemoryRetriever
@@ -255,6 +263,57 @@ class TestRetrieverSearch:
 
 class TestFoundryItems:
     """Test the message items sent to Foundry Memory search."""
+
+    @pytest.mark.parametrize(
+        ("message", "role"),
+        [
+            (HumanMessage(content="Hello"), "user"),
+            (AIMessage(content="Hello"), "assistant"),
+            (AIMessageChunk(content="Hello"), "assistant"),
+            (ToolMessage(content="Hello", tool_call_id="tool_123"), "assistant"),
+            (SystemMessage(content="Hello"), "system"),
+            (BaseMessage(content="Hello", type="developer"), "developer"),
+            (BaseMessage(content="Hello", type="unknown"), "user"),
+        ],
+    )
+    def test_search_uses_default_mapper_with_custom_history_mapper(
+        self, message: BaseMessage, role: str
+    ) -> None:
+        """Custom history mapping affects updates, not search context."""
+        mock_client = Mock()
+        mock_client.beta.memory_stores.search_memories.return_value = Mock(
+            memories=[], search_id="search_abc"
+        )
+        custom_item = EasyInputMessageParam(
+            type="message", role="developer", content="Custom update"
+        )
+        custom_mapper = Mock(return_value=custom_item)
+
+        with patch("azure.ai.projects.AIProjectClient", return_value=mock_client):
+            history = AzureAIMemoryChatMessageHistory(
+                project_endpoint="https://test.api.azureml.ms",
+                store_name="test_store",
+                scope="user:test",
+                base_history=InMemoryChatMessageHistory(),
+                role_mapper=custom_mapper,
+            )
+            history.add_message(message)
+            retriever = history.get_retriever()
+
+        retriever.invoke("Follow up")
+
+        custom_mapper.assert_called_once_with(message)
+        update_items = mock_client.beta.memory_stores.begin_update_memories.call_args[
+            1
+        ]["items"]
+        assert update_items == [custom_item]
+        search_items = mock_client.beta.memory_stores.search_memories.call_args[1][
+            "items"
+        ]
+        assert search_items == [
+            {"type": "message", "role": role, "content": "Hello"},
+            {"type": "message", "role": "user", "content": "Follow up"},
+        ]
 
     def test_search_items_are_typed_messages(self) -> None:
         """Every search item, including the query, should have type "message"."""
