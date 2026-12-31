@@ -104,6 +104,7 @@ from ._converters import (
 )
 from ._error_codes import invocation_error_attributes
 from ._invocation_store import (
+    _TERMINAL_STATUSES,
     InvocationStateStore,
     create_invocation_state_store,
 )
@@ -1491,11 +1492,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         recovery_state: dict[str, Any] = {}
         if context.entry_mode == "recovered":
             terminal_event = await self._latest_invocation_event(invocation_id)
-            if terminal_event is not None and terminal_event.get("status") in {
-                "completed",
-                "failed",
-                "cancelled",
-            }:
+            if (
+                terminal_event is not None
+                and terminal_event.get("status") in _TERMINAL_STATUSES
+            ):
                 self._cancel_requests.pop(invocation_id, None)
                 return self._public_invocation_event(terminal_event)
             event_stream = await streams.get_or_create(invocation_id)
@@ -1942,11 +1942,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         invocation_id: str,
     ) -> Optional[dict[str, Any]]:
         event = await self._latest_invocation_event(invocation_id)
-        if event is None or event.get("status") not in {
-            "completed",
-            "failed",
-            "cancelled",
-        }:
+        if event is None or event.get("status") not in _TERMINAL_STATUSES:
             return None
         return self._public_invocation_event(event)
 
@@ -1965,7 +1961,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 {"error": "Invocation not found."},
                 status_code=404,
             )
-        if event.get("status") in {"completed", "failed", "cancelled"}:
+        if event.get("status") in _TERMINAL_STATUSES:
             return JSONResponse(self._public_invocation_event(event))
 
         session_id = event.get("agent_session_id")
@@ -1986,11 +1982,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         task_run = active_run or self._active_runs.get(invocation_id)
         if task_run is None:
             latest_event = await self._latest_invocation_event(invocation_id)
-            if latest_event is not None and latest_event.get("status") in {
-                "completed",
-                "failed",
-                "cancelled",
-            }:
+            if (
+                latest_event is not None
+                and latest_event.get("status") in _TERMINAL_STATUSES
+            ):
                 return JSONResponse(self._public_invocation_event(latest_event))
             return JSONResponse(
                 {"error": "Invocation is not active in this process."},
@@ -2025,11 +2020,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 )
 
         latest_event = await self._latest_invocation_event(invocation_id)
-        if latest_event is not None and latest_event.get("status") in {
-            "completed",
-            "failed",
-            "cancelled",
-        }:
+        if (
+            latest_event is not None
+            and latest_event.get("status") in _TERMINAL_STATUSES
+        ):
             return JSONResponse(self._public_invocation_event(latest_event))
         return JSONResponse(
             self._invocation_envelope(invocation_id, session_id, status)
