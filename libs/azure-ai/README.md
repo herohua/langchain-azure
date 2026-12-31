@@ -684,6 +684,11 @@ See the [Foundry Toolbox sample](https://github.com/langchain-ai/langchain-azure
 
 Use tools from Azure AI services as LangChain tools via `AzureAIServicesToolkit`. Available tools include Azure AI Content Understanding, Document Intelligence, Image Analysis, Text Analytics for Health, and more.
 
+`AzureAITextAnalyticsHealthTool` raises `RuntimeError` when Azure rejects the
+submitted document, including the service error code and message. Successful
+analysis with no healthcare entities still returns the normal formatted response
+with an empty entity list.
+
 Azure AI Content Understanding is also available as a document loader via `AzureAIContentUnderstandingLoader`. See the [Content Understanding loader notebook](https://github.com/langchain-ai/langchain-azure/blob/main/libs/azure-ai/docs/content_understanding_loader_demo.ipynb) for a full walkthrough.
 
 
