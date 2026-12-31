@@ -2000,6 +2000,46 @@ class AzureSearch(VectorStore):
         return AzureSearchVectorStoreRetriever(vectorstore=self, **kwargs, tags=tags)
 
 
+class _RetrieverSearchMode(NamedTuple):
+    """Sync/async routing and result policy for a retriever search mode."""
+
+    sync_method: str
+    async_method: str
+    returns_scores: bool
+
+    def documents(
+        self, results: Union[List[Document], List[Tuple[Document, float]]]
+    ) -> List[Document]:
+        """Return documents in search order, discarding scores when present."""
+        if self.returns_scores:
+            return [doc for doc, _ in cast(List[Tuple[Document, float]], results)]
+        return cast(List[Document], results)
+
+
+_RETRIEVER_SEARCH_MODES: Dict[str, _RetrieverSearchMode] = {
+    "similarity": _RetrieverSearchMode("vector_search", "avector_search", False),
+    "similarity_score_threshold": _RetrieverSearchMode(
+        "similarity_search_with_relevance_scores",
+        "asimilarity_search_with_relevance_scores",
+        True,
+    ),
+    "hybrid": _RetrieverSearchMode("hybrid_search", "ahybrid_search", False),
+    "hybrid_score_threshold": _RetrieverSearchMode(
+        "hybrid_search_with_relevance_scores",
+        "ahybrid_search_with_relevance_scores",
+        True,
+    ),
+    "semantic_hybrid": _RetrieverSearchMode(
+        "semantic_hybrid_search", "asemantic_hybrid_search", False
+    ),
+    "semantic_hybrid_score_threshold": _RetrieverSearchMode(
+        "semantic_hybrid_search_with_score",
+        "asemantic_hybrid_search_with_score",
+        True,
+    ),
+}
+
+
 class AzureSearchVectorStoreRetriever(BaseRetriever):
     """Retriever that uses `Azure Cognitive Search`."""
 
@@ -2022,14 +2062,7 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
             both raises `ValueError`.
     """
 
-    allowed_search_types: ClassVar[Collection[str]] = (
-        "similarity",
-        "similarity_score_threshold",
-        "hybrid",
-        "hybrid_score_threshold",
-        "semantic_hybrid",
-        "semantic_hybrid_score_threshold",
-    )
+    allowed_search_types: ClassVar[Collection[str]] = tuple(_RETRIEVER_SEARCH_MODES)
 
     model_config = ConfigDict(
         arbitrary_types_allowed=True,
@@ -2057,6 +2090,13 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
             params["filters"] = filter_expression
         return params
 
+    def _get_search_mode(self) -> _RetrieverSearchMode:
+        # Unvalidated model updates can set an unhashable search type.
+        for search_type, mode in _RETRIEVER_SEARCH_MODES.items():
+            if self.search_type == search_type:
+                return mode
+        raise ValueError(f"search_type of {self.search_type} not allowed.")
+
     def _get_relevant_documents(
         self,
         query: str,
@@ -2064,37 +2104,9 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
         **kwargs: Any,
     ) -> List[Document]:
         params = self._get_search_params(kwargs)
-
-        if self.search_type == "similarity":
-            docs = self.vectorstore.vector_search(query, k=self.k, **params)
-        elif self.search_type == "similarity_score_threshold":
-            docs = [
-                doc
-                for doc, _ in self.vectorstore.similarity_search_with_relevance_scores(
-                    query, k=self.k, **params
-                )
-            ]
-        elif self.search_type == "hybrid":
-            docs = self.vectorstore.hybrid_search(query, k=self.k, **params)
-        elif self.search_type == "hybrid_score_threshold":
-            docs = [
-                doc
-                for doc, _ in self.vectorstore.hybrid_search_with_relevance_scores(
-                    query, k=self.k, **params
-                )
-            ]
-        elif self.search_type == "semantic_hybrid":
-            docs = self.vectorstore.semantic_hybrid_search(query, k=self.k, **params)
-        elif self.search_type == "semantic_hybrid_score_threshold":
-            docs = [
-                doc
-                for doc, _ in self.vectorstore.semantic_hybrid_search_with_score(
-                    query, k=self.k, **params
-                )
-            ]
-        else:
-            raise ValueError(f"search_type of {self.search_type} not allowed.")
-        return docs
+        mode = self._get_search_mode()
+        search = getattr(self.vectorstore, mode.sync_method)
+        return mode.documents(search(query, k=self.k, **params))
 
     async def _aget_relevant_documents(
         self,
@@ -2104,39 +2116,9 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
         **kwargs: Any,
     ) -> List[Document]:
         params = self._get_search_params(kwargs)
-
-        if self.search_type == "similarity":
-            docs = await self.vectorstore.avector_search(query, k=self.k, **params)
-        elif self.search_type == "similarity_score_threshold":
-            docs_and_scores = (
-                await self.vectorstore.asimilarity_search_with_relevance_scores(
-                    query, k=self.k, **params
-                )
-            )
-            docs = [doc for doc, _ in docs_and_scores]
-        elif self.search_type == "hybrid":
-            docs = await self.vectorstore.ahybrid_search(query, k=self.k, **params)
-        elif self.search_type == "hybrid_score_threshold":
-            docs_and_scores = (
-                await self.vectorstore.ahybrid_search_with_relevance_scores(
-                    query, k=self.k, **params
-                )
-            )
-            docs = [doc for doc, _ in docs_and_scores]
-        elif self.search_type == "semantic_hybrid":
-            docs = await self.vectorstore.asemantic_hybrid_search(
-                query, k=self.k, **params
-            )
-        elif self.search_type == "semantic_hybrid_score_threshold":
-            docs = [
-                doc
-                for doc, _ in await self.vectorstore.asemantic_hybrid_search_with_score(
-                    query, k=self.k, **params
-                )
-            ]
-        else:
-            raise ValueError(f"search_type of {self.search_type} not allowed.")
-        return docs
+        mode = self._get_search_mode()
+        search = getattr(self.vectorstore, mode.async_method)
+        return mode.documents(await search(query, k=self.k, **params))
 
 
 def _results_to_documents(
