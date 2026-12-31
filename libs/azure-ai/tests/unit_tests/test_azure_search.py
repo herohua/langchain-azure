@@ -1156,6 +1156,45 @@ async def test_from_embeddings_accepts_constructor_kwargs(
 
 @pytest.mark.requires("azure.search.documents")
 @pytest.mark.parametrize("use_async", [False, True])
+async def test_from_embeddings_rejects_invalid_key_encoding_before_index_access(
+    use_async: bool,
+) -> None:
+    """An invalid key policy must not look up or create a missing index."""
+    from azure.core.exceptions import ResourceNotFoundError
+    from azure.search.documents.indexes import SearchIndexClient
+
+    text_embeddings = [("hello world", DEFAULT_EMBEDDING_MODEL.embed_query("hello"))]
+    kwargs: Dict[str, Any] = {
+        "azure_search_endpoint": DEFAULT_ENDPOINT,
+        "azure_search_key": DEFAULT_KEY,
+        "keys": ["doc-1"],
+        "key_encoding": "invalid",
+    }
+
+    with (
+        patch.object(
+            SearchIndexClient,
+            "get_index",
+            side_effect=[ResourceNotFoundError(), mock_default_index()],
+        ) as get_index,
+        patch.object(SearchIndexClient, "create_index") as create_index,
+        pytest.raises(ValueError, match="Unknown key_encoding: 'invalid'"),
+    ):
+        if use_async:
+            await AzureSearch.afrom_embeddings(
+                text_embeddings, DEFAULT_EMBEDDING_MODEL, **kwargs
+            )
+        else:
+            AzureSearch.from_embeddings(
+                text_embeddings, DEFAULT_EMBEDDING_MODEL, **kwargs
+            )
+
+    assert create_index.call_count == 0
+    get_index.assert_not_called()
+
+
+@pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True])
 async def test_add_texts_accepts_one_shot_iterable(use_async: bool) -> None:
     """Texts from a generator must not be lost after they are embedded."""
     from azure.search.documents import SearchClient

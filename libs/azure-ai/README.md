@@ -66,9 +66,10 @@ When supplying document keys to `AzureSearch.from_embeddings()` or `afrom_embedd
 use `key_encoding="preserve"` to store keys as given or `key_encoding="base64"` to
 store URL-safe Base64 keys. Both explicit modes behave the same in sync and async
 calls. The deprecated `"legacy"` default keeps supplied keys as given in sync
-calls and encodes them in async calls. When updating a record, use the policy
-that matches its stored key. Metadata containing the index key field can
-override the resulting key.
+calls and encodes them in async calls. An unknown policy raises `ValueError`
+before the factory looks up or creates the index. When updating a record, use
+the policy that matches its stored key. Metadata containing the index key field
+can override the resulting key.
 
 For more details and tutorials, see the [Microsoft Foundry development guide](https://aka.ms/azureai/langchain).
 

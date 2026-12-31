@@ -70,14 +70,20 @@ FIELDS_METADATA = "metadata"
 MAX_UPLOAD_BATCH_SIZE = 1000
 
 
+def _validate_key_encoding(
+    key_encoding: Literal["preserve", "base64", "legacy"],
+) -> None:
+    if key_encoding not in ("preserve", "base64", "legacy"):
+        raise ValueError(f"Unknown key_encoding: {key_encoding!r}")
+
+
 def _prepare_key_encoding(
     keys: Optional[List[str]],
     key_encoding: Literal["preserve", "base64", "legacy"],
     *,
     is_async: bool = False,
 ) -> bool:
-    if key_encoding not in ("preserve", "base64", "legacy"):
-        raise ValueError(f"Unknown key_encoding: {key_encoding!r}")
+    _validate_key_encoding(key_encoding)
     if keys and is_async and key_encoding == "legacy":
         warn_deprecated(
             'key_encoding="legacy"',
@@ -1896,7 +1902,8 @@ class AzureSearch(VectorStore):
                 given; "base64" URL-safe-base64-encodes them. The deprecated
                 default, "legacy", encodes supplied keys in this async method.
                 Generated keys are encoded in all modes. Metadata containing the
-                index key field can override the resulting key.
+                index key field can override the resulting key. Unknown policies
+                are rejected before accessing the index.
             **kwargs: Constructor options and optional document `keys` for upload.
 
         Returns:
@@ -1910,6 +1917,7 @@ class AzureSearch(VectorStore):
         if first_text_embedding is None:
             raise ValueError("Cannot create AzureSearch from empty embeddings.")
         vector_search_dimensions = len(first_text_embedding[1])
+        _validate_key_encoding(key_encoding)
 
         azure_search = cls(
             azure_search_endpoint=azure_search_endpoint,
@@ -1957,6 +1965,7 @@ class AzureSearch(VectorStore):
                 default, "legacy", keeps supplied keys as given in this sync
                 method. Generated keys are encoded in all modes. Metadata
                 containing the index key field can override the resulting key.
+                Unknown policies are rejected before accessing the index.
             **kwargs: Constructor options and optional document `keys` for upload.
 
         Returns:
@@ -1971,6 +1980,7 @@ class AzureSearch(VectorStore):
         if first_text_embedding is None:
             raise ValueError("Cannot create AzureSearch from empty embeddings.")
         vector_search_dimensions = len(first_text_embedding[1])
+        _validate_key_encoding(key_encoding)
 
         azure_search = cls(
             azure_search_endpoint=azure_search_endpoint,
