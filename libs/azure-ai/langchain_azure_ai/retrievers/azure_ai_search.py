@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 import requests
@@ -69,6 +69,10 @@ class AzureAISearchRetriever(BaseRetriever):
     retriever.invoke("here is my unstructured query string")
     ```
 
+    Async HTTP status errors report the numeric status without request or
+    response details. An unexpected response media type raises `ValueError`
+    without those details when decoding JSON.
+
     **Use within a chain:**
 
     ```python
@@ -123,7 +127,13 @@ class AzureAISearchRetriever(BaseRetriever):
     content_key: str = "content"
     """Key in a retrieved result to set as the Document page_content."""
     top_k: Optional[int] = None
-    """Number of results to retrieve. Set to None to retrieve all results."""
+    """Number of results to retrieve across pages. Set to None to retrieve all
+    results, following continuations until exhausted. A positive limit stops
+    paging as soon as that many results have been retrieved. A continuation
+    that repeats a previously requested URL raises ValueError only if more
+    results are needed. Continuations must use absolute URLs on the configured
+    HTTPS origin; invalid destinations raise ValueError. HTTP redirects are not
+    followed and raise a search-request error."""
     filter: Optional[str] = None
     """OData $filter expression to apply to the search query."""
 
@@ -189,31 +199,112 @@ class AzureAISearchRetriever(BaseRetriever):
             headers["api-key"] = f"{self.api_key}"
         return headers
 
-    def _search(self, query: str) -> List[dict]:
-        search_url = self._build_search_url(query)
-        response = requests.get(search_url, headers=self._headers)
-        if response.status_code != 200:
-            raise Exception(f"Error in search request: {response}")
+    @staticmethod
+    def _validate_search_url(search_url: str, initial_url: str) -> None:
+        """Reject destinations outside the configured HTTPS origin."""
+        error = "Search URL must use the configured HTTPS origin without userinfo."
+        if (
+            not isinstance(search_url, str)
+            or "\\" in search_url
+            or any(ord(char) <= 32 or ord(char) == 127 for char in search_url)
+        ):
+            raise ValueError(error)
+        try:
+            initial = urlsplit(initial_url)
+            destination = urlsplit(search_url)
+            initial_port = initial.port if initial.port is not None else 443
+            destination_port = destination.port if destination.port is not None else 443
+        except ValueError:
+            raise ValueError(error) from None
+        if (
+            initial.scheme != "https"
+            or destination.scheme != "https"
+            or not destination.hostname
+            or destination.hostname != initial.hostname
+            or destination_port != initial_port
+            or destination.username is not None
+            or destination.password is not None
+        ):
+            raise ValueError(error)
 
-        return json.loads(response.text)["value"]
+    @staticmethod
+    def _reject_repeated_continuation(
+        next_url: object, requested_urls: set[str]
+    ) -> None:
+        if isinstance(next_url, str) and next_url in requested_urls:
+            raise ValueError("Search continuation repeats a previously requested URL.")
+
+    def _search(self, query: str) -> List[dict]:
+        initial_url = self._build_search_url(query)
+        search_url = initial_url
+        results: List[dict] = []
+        requested_urls: set[str] = set()
+        with requests.Session() as session:
+            while search_url:
+                self._validate_search_url(search_url, initial_url)
+                requested_urls.add(search_url)
+                response = session.get(
+                    search_url, headers=self._headers, allow_redirects=False
+                )
+                if response.status_code != 200:
+                    raise Exception(f"Error in search request: {response}")
+                response_json = json.loads(response.text)
+                search_url = response_json.get("@odata.nextLink")
+                results.extend(response_json["value"])
+                if (
+                    self.top_k is not None
+                    and self.top_k > 0
+                    and len(results) >= self.top_k
+                ):
+                    return results[: self.top_k]
+                self._reject_repeated_continuation(search_url, requested_urls)
+
+        return results
 
     async def _asearch(self, query: str) -> List[dict]:
-        search_url = self._build_search_url(query)
         if not self.aiosession:
             async with aiohttp.ClientSession() as session:
-                async with session.get(search_url, headers=self._headers) as response:
-                    if response.status != 200:
-                        raise Exception(f"Error in search request: {response}")
-                    response_json = await response.json()
-        else:
-            async with self.aiosession.get(
-                search_url, headers=self._headers
+                return await self._asearch_with_session(query, session)
+        return await self._asearch_with_session(query, self.aiosession)
+
+    async def _aget_search_page(
+        self, search_url: str, session: aiohttp.ClientSession
+    ) -> dict[str, Any]:
+        try:
+            async with session.get(
+                search_url, headers=self._headers, allow_redirects=False
             ) as response:
                 if response.status != 200:
-                    raise Exception(f"Error in search request: {response}")
-                response_json = await response.json()
+                    raise Exception(f"Error in search request: {response.status}")
+                return await response.json()
+        except aiohttp.ContentTypeError:
+            error: Exception = ValueError(
+                "Error decoding search response: expected JSON content."
+            )
+        except aiohttp.ClientResponseError as exc:
+            error = Exception(f"Error in search request: {exc.status}")
 
-        return response_json["value"]
+        # Raise outside the handlers to avoid chaining credential-bearing errors.
+        raise error
+
+    async def _asearch_with_session(
+        self, query: str, session: aiohttp.ClientSession
+    ) -> List[dict]:
+        initial_url = self._build_search_url(query)
+        search_url: str | None = initial_url
+        results: List[dict] = []
+        requested_urls: set[str] = set()
+        while search_url:
+            self._validate_search_url(search_url, initial_url)
+            requested_urls.add(search_url)
+            response_json = await self._aget_search_page(search_url, session)
+            search_url = response_json.get("@odata.nextLink")
+            results.extend(response_json["value"])
+            if self.top_k is not None and self.top_k > 0 and len(results) >= self.top_k:
+                return results[: self.top_k]
+            self._reject_repeated_continuation(search_url, requested_urls)
+
+        return results
 
     def _get_relevant_documents(
         self, query: str, *, run_manager: CallbackManagerForRetrieverRun
