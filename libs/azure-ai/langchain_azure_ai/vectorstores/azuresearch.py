@@ -1039,13 +1039,16 @@ class AzureSearch(VectorStore):
             query (str): The query text for which to find similar documents.
             k (int): The number of documents to return. Default is 4.
             filters: Filtering expression. Defaults to None.
-            **kwargs: Additional keyword arguments.
+            **kwargs: Additional options forwarded to the Azure Search client's
+                search method, such as vector_filter_mode.
 
         Returns:
             List[Document]: A list of documents that are most similar to the query text.
 
         """
-        docs_and_scores = self.vector_search_with_score(query, k=k, filters=filters)
+        docs_and_scores = self.vector_search_with_score(
+            query, k=k, filters=filters, **kwargs
+        )
         return [doc for doc, _ in docs_and_scores]
 
     async def avector_search(
@@ -1057,14 +1060,15 @@ class AzureSearch(VectorStore):
             query (str): The query text for which to find similar documents.
             k (int): The number of documents to return. Default is 4.
             filters: Filtering expression. Defaults to None.
-            **kwargs: Additional keyword arguments.
+            **kwargs: Additional options forwarded to the Azure Search client's
+                search method, such as vector_filter_mode.
 
         Returns:
             List[Document]: A list of documents that are most similar to the query text.
 
         """
         docs_and_scores = await self.avector_search_with_score(
-            query, k=k, filters=filters
+            query, k=k, filters=filters, **kwargs
         )
         return [doc for doc, _ in docs_and_scores]
 
@@ -1081,7 +1085,8 @@ class AzureSearch(VectorStore):
             query (str): Text to look up documents similar to.
             k (int, optional): Number of Documents to return. Defaults to 4.
             filters (str, optional): Filtering expression. Defaults to None.
-            **kwargs: Additional keyword arguments.
+            **kwargs: Additional options forwarded to the Azure Search client's
+                search method, such as vector_filter_mode.
 
         Returns:
             List[Tuple[Document, float]]: List of Documents most similar
@@ -1089,7 +1094,7 @@ class AzureSearch(VectorStore):
 
         """
         embedding = self.embed_query(query)
-        results = self._simple_search(embedding, "", k, filters=filters)
+        results = self._simple_search(embedding, "", k, filters=filters, **kwargs)
 
         return _results_to_documents(results, self._field_names)
 
@@ -1106,7 +1111,8 @@ class AzureSearch(VectorStore):
             query (str): Text to look up documents similar to.
             k (int, optional): Number of Documents to return. Defaults to 4.
             filters (str, optional): Filtering expression. Defaults to None.
-            **kwargs: Additional keyword arguments.
+            **kwargs: Additional options forwarded to the Azure Search client's
+                search method, such as vector_filter_mode.
 
         Returns:
             List[Tuple[Document, float]]: List of Documents most similar
