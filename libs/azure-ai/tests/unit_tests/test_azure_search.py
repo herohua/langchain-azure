@@ -497,14 +497,14 @@ async def test_async_ids_used_correctly() -> None:
     documents = [
         Document(
             page_content="page zero Lorem Ipsum",
-            metadata={"source": "document.pdf", "page": 0, "id": "ID-document-1"},
+            metadata={"source": "document.pdf", "page": 0, "id": "source-1"},
         ),
         Document(
             page_content="page one Lorem Ipsum",
-            metadata={"source": "document.pdf", "page": 1, "id": "ID-document-2"},
+            metadata={"source": "document.pdf", "page": 1, "id": "source-2"},
         ),
     ]
-    ids_provided = [i.metadata.get("id") for i in documents]
+    ids_provided = ["ID-document-1", "ID-document-2"]
 
     with (
         patch.object(SearchClient, "upload_documents", mock_upload_documents),
@@ -522,6 +522,10 @@ async def test_async_ids_used_correctly() -> None:
     assert sync_ids == async_ids == ids_provided
     assert [doc["id"] for doc in uploaded["sync"][0]] == ids_provided
     assert [doc["id"] for doc in uploaded["async"][0]] == ids_provided
+    for mode in ("sync", "async"):
+        assert [json.loads(doc["metadata"]) for doc in uploaded[mode][0]] == [
+            document.metadata for document in documents
+        ]
 
 
 @pytest.mark.requires("azure.search.documents")
