@@ -1895,7 +1895,8 @@ class AzureSearch(VectorStore):
             key_encoding: How to store supplied keys: "preserve" keeps them as
                 given; "base64" URL-safe-base64-encodes them. The deprecated
                 default, "legacy", encodes supplied keys in this async method.
-                Generated keys are encoded in all modes.
+                Generated keys are encoded in all modes. Metadata containing the
+                index key field can override the resulting key.
             **kwargs: Constructor options and optional document `keys` for upload.
 
         Returns:
@@ -1954,7 +1955,8 @@ class AzureSearch(VectorStore):
             key_encoding: How to store supplied keys: "preserve" keeps them as
                 given; "base64" URL-safe-base64-encodes them. The deprecated
                 default, "legacy", keeps supplied keys as given in this sync
-                method. Generated keys are encoded in all modes.
+                method. Generated keys are encoded in all modes. Metadata
+                containing the index key field can override the resulting key.
             **kwargs: Constructor options and optional document `keys` for upload.
 
         Returns:
