@@ -993,6 +993,35 @@ async def test_retriever_rejects_invalid_search_type(use_async: bool) -> None:
 
 
 @pytest.mark.requires("azure.search.documents")
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_retriever_rejects_unhashable_search_type(use_async: bool) -> None:
+    from azure.search.documents import SearchClient
+    from azure.search.documents.aio import SearchClient as AsyncSearchClient
+    from azure.search.documents.indexes import SearchIndexClient
+
+    client = AsyncSearchClient if use_async else SearchClient
+    results = EmptyAsyncSearchResults() if use_async else EmptySearchResults()
+    with (
+        patch.object(SearchIndexClient, "get_index", mock_default_index),
+        patch.object(client, "search", return_value=results) as search,
+    ):
+        retriever = (
+            create_vector_store()
+            .as_retriever()
+            .model_copy(update={"search_type": ["hybrid"]})
+        )
+        with pytest.raises(
+            ValueError, match=r"^search_type of \['hybrid'\] not allowed\.$"
+        ):
+            if use_async:
+                await retriever.ainvoke("query")
+            else:
+                retriever.invoke("query")
+
+    search.assert_not_called()
+
+
+@pytest.mark.requires("azure.search.documents")
 @pytest.mark.parametrize("search_type", _RETRIEVER_SEARCH_TYPES)
 @pytest.mark.parametrize("filter_param", ["filter", "filters"])
 def test_retriever_applies_filter(search_type: str, filter_param: str) -> None:

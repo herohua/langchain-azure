@@ -2091,10 +2091,11 @@ class AzureSearchVectorStoreRetriever(BaseRetriever):
         return params
 
     def _get_search_mode(self) -> _RetrieverSearchMode:
-        mode = _RETRIEVER_SEARCH_MODES.get(self.search_type)
-        if mode is None:
-            raise ValueError(f"search_type of {self.search_type} not allowed.")
-        return mode
+        # Unvalidated model updates can set an unhashable search type.
+        for search_type, mode in _RETRIEVER_SEARCH_MODES.items():
+            if self.search_type == search_type:
+                return mode
+        raise ValueError(f"search_type of {self.search_type} not allowed.")
 
     def _get_relevant_documents(
         self,
