@@ -1,6 +1,7 @@
 """Offline regression tests for the v2 router notebook."""
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -24,9 +25,12 @@ def _router_graph() -> tuple[Any, MagicMock]:
     openai_client.conversations.create.return_value = MagicMock(id="conv_router")
     client.get_openai_client.return_value = openai_client
 
-    notebook_path = (
-        Path(__file__).resolve().parents[2] / "docs" / "azure_ai_agents_demo_v2.ipynb"
-    )
+    relative_path = Path("docs") / "azure_ai_agents_demo_v2.ipynb"
+    notebook_path = Path(__file__).resolve().parents[2] / relative_path
+    workspace = os.environ.get("GITHUB_WORKSPACE")
+    if not notebook_path.is_file() and workspace:
+        # Release tests are copied outside the checkout without the docs.
+        notebook_path = Path(workspace) / "libs" / "azure-ai" / relative_path
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     cell = next(cell for cell in notebook["cells"] if cell["id"] == "8464b2b4")
     namespace: dict[str, Any] = {
